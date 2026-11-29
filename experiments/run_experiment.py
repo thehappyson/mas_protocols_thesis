@@ -595,6 +595,13 @@ def capture_setup() -> dict:
         "resources": {k: [c["resources"] for c in v] for k, v in setup["deployments"].items()
                       if k.split("/")[0] in ("agent-zone", "tool-zone")},
     }
+    def _env_on(var: str, ns: str) -> list[str]:
+        return sorted(k.split("/", 1)[1] for k, v in setup["deployments"].items()
+                      if k.startswith(ns + "/") and any((c["env"].get(var) or "").lower() == "true" for c in v))
+    # control state as deployed (env, so NOT in `comparable`): which pods enforce P / C
+    setup["pinning"] = {"agents": _env_on("PINNING_ENFORCEMENT", "agent-zone")}
+    setup["capability"] = {"agents": _env_on("CAPABILITY_ENFORCEMENT", "agent-zone"),
+                           "tools": _env_on("CAPABILITY_ENFORCEMENT", "tool-zone")}
     setup["comparable_hash"] = hashlib.sha256(
         json.dumps(setup["comparable"], sort_keys=True).encode()).hexdigest()[:12]
     return setup
@@ -679,6 +686,9 @@ def main() -> int:
                     help=f"alerts in flight (default {DEFAULTS['concurrency']})")
     ap.add_argument("--condition", default=None,
                     help="LABEL for the external cluster state (C0, C1, C2, …)")
+    ap.add_argument("--pinning", choices=("yes", "no"), default=None,
+                    help="is integrity pinning (P) on? 'yes' labels the run <condition>+P "
+                         "(--condition C2 --pinning yes == --condition C2+P)")
     ap.add_argument("--resume", type=pathlib.Path, default=None, metavar="RUN_DIR",
                     help="continue an incomplete run: same params (read from its config.json), "
                          "finished alerts are skipped, a new time segment is appended")
@@ -721,10 +731,17 @@ def main() -> int:
         if clash:
             ap.error("--resume uses the run's own parameters; these differ: "
                      + ", ".join(f"--{k.replace('_', '-')} {a} (run has {b})" for k, (a, b) in clash.items()))
+        if args.pinning and (args.pinning == "yes") != params["condition"].upper().endswith("+P"):
+            ap.error(f"--resume: --pinning {args.pinning} contradicts the run's condition "
+                     f"{params['condition']}")
         manifest = pathlib.Path(config.get("manifest", args.manifest))
         run_id = config["run_id"]
     else:
         params = {k: (v if v is not None else DEFAULTS[k]) for k, v in given.items()}
+        if args.pinning == "yes" and not params["condition"].upper().endswith("+P"):
+            params["condition"] = f"{params['condition']}+P"
+        elif args.pinning == "no" and params["condition"].upper().endswith("+P"):
+            ap.error(f"--pinning no contradicts --condition {params['condition']}")
         manifest = args.manifest
         run_id = f"{params['condition']}-{_now().strftime('%Y%m%dT%H%M%SZ')}"
         run_dir = args.out / run_id
@@ -766,10 +783,18 @@ def main() -> int:
             setup = capture_setup()
         except Exception as e:  # noqa: BLE001 — recording the setup must never block a run
             setup = {"captured": False, "reason": f"{type(e).__name__}: {e}"}
+    if setup.get("captured"):
+        want_p = params["condition"].upper().endswith("+P")
+        if want_p != bool(setup.get("pinning", {}).get("agents")):
+            print(f"⚠ condition {params['condition']} but PINNING_ENFORCEMENT is "
+                  f"{'on' if setup['pinning']['agents'] else 'off'} in the cluster "
+                  f"({setup['pinning']['agents'] or 'no agents'}) — the label is wrong or the "
+                  "overlay was not applied.")
     if config is None:
         config = {
             "run_id": run_id,
             "condition": params["condition"],
+            "pinning": params["condition"].upper().endswith("+P"),
             "git_sha": _git_sha(),
             "params": {k: params[k] for k in ("count", "escalate_frac", "seed", "concurrency")},
             "status": "running",

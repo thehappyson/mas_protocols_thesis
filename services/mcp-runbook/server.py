@@ -35,6 +35,7 @@ from mcp.server.mcpserver import MCPServer
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import capability_client  # noqa: E402 (shared PEP, tool image)
+import harness_hooks  # noqa: E402 (experiment-only A6 hooks, off unless HARNESS_HOOKS)
 from mcp_db import rows  # noqa: E402  (shared DB helper, tool image)
 
 # Matches the container env convention in deployment/base/tools/runbook.yaml.
@@ -99,6 +100,7 @@ def search_runbook(query: str, limit: int = 3) -> list[dict[str, Any]]:
 
 
 capability_client.install_pep(server)  # C control: verify tools/call at the PDP
+harness_hooks.install_mcp(server)  # after the PEP: A6 mutation/shadow simulation
 
 if __name__ == "__main__":
     server.run(

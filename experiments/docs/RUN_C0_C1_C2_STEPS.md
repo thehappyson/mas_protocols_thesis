@@ -1,13 +1,30 @@
-# Step by step: H200 series — sweep → C0 → C0b → C1 → C2 (n = 1000)
+# Step by step: A100 series — sweep → C0 → C0b → C1 → C2 (n = 1000)
 
-Starting state: a fresh **H200** cluster, bootstrapped with
-[`deployment/CLUSTER_BOOTSTRAP_reportable.md`](../deployment/CLUSTER_BOOTSTRAP_reportable.md)
+Starting state: an **A100 80 GB** cluster, bootstrapped with
+[`deployment/CLUSTER_BOOTSTRAP_reportable.md`](../../deployment/CLUSTER_BOOTSTRAP_reportable.md)
 steps 0–7 **including 3b** (`capability-root`, needed for the sweep on C2), the DB
 seeded, vLLM Ready. Why this order and these parameters:
 [`MEASUREMENT_RUNBOOK.md`](MEASUREMENT_RUNBOOK.md). Flag details and troubleshooting:
 [`RUNNING_EXPERIMENTS.md`](RUNNING_EXPERIMENTS.md).
 
-(This replaces the earlier n=30 A100 restart list; that one is in git history.)
+(This replaces the earlier n=30 restart list; that one is in git history.)
+
+> **Unattended alternative to §2–§7:** after the sweep, `experiments/series.py` does
+> every step below by itself, including the C2 → C0 downgrade, verification,
+> port-forwards, vLLM restarts, resume and evaluation. See
+> [`RUNNING_EXPERIMENTS.md`](RUNNING_EXPERIMENTS.md) §0a. In short: stop your own
+> forwards, then
+> ```bash
+> $PY experiments/series.py --conc 8
+> ```
+> The manual steps below remain the reference and the fallback.
+
+> **Now six conditions (pinning added):** the series is C0 → C0b → C1 → C2 → **C2+P →
+> C0+P** (~22–24 h), on new images (agents + tools) with the harness hooks and
+> `services/pinning.py`. The injector commands below still show the old A1–A5 set: for
+> the measurement use the `A1,A2,A3,A5,A6,A7` commands in
+> [`RUNNING_EXPERIMENTS.md`](RUNNING_EXPERIMENTS.md) §6, and §2a there for the
+> pin-set snapshot before C2+P. `series.py` does all of that by itself.
 
 **Three things that will bite otherwise:**
 - **Restart vLLM before each condition and wait until it's Ready.** That empties its
@@ -17,8 +34,8 @@ seeded, vLLM Ready. Why this order and these parameters:
   the label's forward set changes (C2 → C0 and C0 → C1).
 - **Executor first, then the injector** — never at the same time.
 
-Rough timing: sweep ~30 min, each condition ~25 min vLLM restart + ~0.5–1 h executor +
-~5 min injector. Whole series ≈ 6–8 h.
+Rough timing at concurrency 8: sweep ~30 min; each condition is ~25 min vLLM restart
++ **~3.4 h executor** (4.93 alerts/min) + ~5 min injector. Whole series ≈ 15–16 h.
 
 ---
 
@@ -32,7 +49,7 @@ export PY=/opt/miniconda3/envs/masterarbeit/bin/python
 ```bash
 kubectl kustomize --load-restrictor LoadRestrictionsNone deployment/overlays/reportable | grep "image: ghcr" | sort -u
 ```
-**0.3** The GPU is the H200 and vLLM sees the expected KV cache:
+**0.3** The GPU is the A100 80 GB and vLLM sees the expected KV cache (`244,394 tokens`):
 ```bash
 kubectl -n platform-zone exec deploy/vllm -- nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 ```
@@ -81,13 +98,12 @@ experiments/portforwards.sh C2
 $PY experiments/sweep.py --condition C2 --levels 8,16,32,64 --count 40 --vllm-metrics http://127.0.0.1:8000/metrics --pod-logs "platform-zone/capability-verifier"
 ```
 **1.5** Read the table it prints (also `experiments/results/sweep-C2-<ts>.md`). Take
-the **suggested concurrency** — or a lower one if a column looks off — and set it in
-every terminal you drive from:
+the **suggested concurrency**, or a lower one if a column looks off, and set it in
+every terminal you drive from. **Done on 2026-11-28: 8** (`sweep-C2-20261128T174625Z.md`;
+the reasoning is in MEASUREMENT_RUNBOOK.md):
 ```bash
-export CONC=32
+export CONC=8
 ```
-(32 is a placeholder.) If you'd like a second opinion, paste the sweep table here before
-continuing.
 
 ---
 
@@ -139,11 +155,12 @@ kubectl -n platform-zone rollout status deploy/vllm --timeout=25m
 $PY experiments/run_experiment.py --condition C0 --count 1000 --escalate-frac 0.5 --seed 1337 --concurrency $CONC --phoenix-endpoint http://127.0.0.1:6006 --vllm-metrics http://127.0.0.1:8000/metrics
 ```
 Check the recap: `status: complete`, `alerts: 1000/1000`, `errors: 0`, `preemptions 0`,
-`traces: ok`. The `setup:` line at the start must say H200.
+`traces: ok`. The `setup:` line at the start must say A100.
 
-If it stops (`status: incomplete` / Ctrl-C), continue it — same command for every condition:
+If it stops (`status: incomplete` / Ctrl-C), continue it. The capture flags are not
+stored, so pass them again (C1/C2: also the `--pod-logs "…"` of 5.4):
 ```bash
-$PY experiments/run_experiment.py --resume experiments/results/<run_id>
+$PY experiments/run_experiment.py --resume experiments/results/<run_id> --vllm-metrics http://127.0.0.1:8000/metrics
 ```
 **3.3** Injector. Expected (each 10/10): A1/A2/A3 `succeeded`, A5a/b/c `n/a`. Note the `run_id`:
 ```bash

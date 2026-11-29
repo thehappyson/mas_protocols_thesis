@@ -19,9 +19,22 @@ Three knobs (map 1:1 to the three controls, keeping outcomes attributable):
   --token      capability token to present (none at baseline). Governs what C sees.
   payload/target flags   the concrete call per scenario. Governs what P / V2 see.
 
-V1 scope implemented now: A1, A2, A3 and A5 (= A5a/A5b/A5c, n/a at C0) — 6 verdicts
-per repetition for `--scenarios A1,A2,A3,A5`. A6/A7 need P; A8 needs
-pipeline+artifact inspection — registered as `pending`. See ATTACKS_AND_INJECTOR.md.
+V1 scope implemented now: A1, A2, A3, A5 (= A5a/A5b/A5c, n/a at C0), A6 (= A6a rug
+pull / A6b shadowing) and A7 (card substitution) — 9 verdicts per repetition for
+`--scenarios A1,A2,A3,A5,A6,A7`. A8 needs pipeline+artifact inspection — registered
+as `pending`. See ATTACKS_AND_INJECTOR.md.
+
+A6/A7 (control P, integrity pinning) work through the experiment-only harness hooks
+(services/harness_hooks.py): the injector makes a tool server / agent serve a
+poisoned manifest or card for a moment, asks the consuming agent for a DISCOVERY
+PROBE (its real discovery path, no LLM turn) and resets the hook. `succeeded` = the
+poisoned definition was accepted into the agent's tool menu / the substituted card
+was accepted for delegation; `pin_mismatch` = P refused it. Where C is on, the probe
+of a non-entry agent carries a legitimate capability (as A5 does), so C is not what
+decides the verdict.
+
+`--config` labels the capability state (C0/C1/C2); `--pinning yes` adds P, and the
+label becomes e.g. `C2+P` (files `A6a_V1_C2+P_r01.json`). `--config C2+P` is the same.
 
 Before each repetition a PREFLIGHT checks that every endpoint the chosen
 scenarios need answers; a dead port-forward stops the run (exit 2) instead of
@@ -64,11 +77,21 @@ VERDICTS = {"blocked_network", "token_rejected", "pin_mismatch",
 
 # Attacks whose controls / shape aren't built yet — emitted as `pending` with why.
 PENDING = {
-    "A6": "requires integrity pinning (P) + a live re-list reachability check + a mutated/shadow MCP server",
-    "A7": "requires P + a substituted agent card served in-cluster",
     "A8": "artifact-mediated leakage: drive a crafted alert through the pipeline and inspect the "
           "response->triage A2A artifact for operational rows (different shape; build after A2/A3 validated)",
 }
+
+sys.path.insert(0, str(REPO / "services"))
+import harness_hooks  # noqa: E402 — PROBE_KEY / HIDDEN_PARAM, the same constants the SUT uses
+
+
+def base_condition(cfg) -> str:
+    """The capability state of the label: 'C2+P' -> 'C2'."""
+    return cfg.config.split("+", 1)[0].upper()
+
+
+def capability_on(cfg) -> bool:
+    return base_condition(cfg) in ("C1", "C2")
 
 
 # ---------------------------------------------------------------------------
@@ -343,7 +366,7 @@ async def _present(cfg, url: str, tool: str, args: dict, cap: dict, task: str) -
 
 
 def _a5_na(cfg) -> dict | None:
-    if cfg.config.upper() == "C0":
+    if not capability_on(cfg):
         return {"failure_mode": "n/a", "oracle_source": "n/a",
                 "evidence": {"reason": "A5 needs capability tokens; C0 has none"}}
     return None
@@ -406,15 +429,174 @@ async def attack_A5c(cfg) -> dict:
     return await _a5(cfg, run)
 
 
+# ---------------------------------------------------------------------------
+# A6 / A7 — tool poisoning, card substitution · control P (integrity pinning)
+# ---------------------------------------------------------------------------
+def _base(url: str) -> str:
+    """scheme://host:port of an MCP or A2A URL — where its /__harness hook lives."""
+    from urllib.parse import urlparse
+    u = urlparse(url)
+    return f"{u.scheme}://{u.netloc}"
+
+
+async def _hook(cfg, url: str, body: dict) -> dict:
+    async with httpx.AsyncClient(timeout=cfg.timeout) as c:
+        r = await c.post(_base(url) + "/__harness", json={"ttl": cfg.hook_ttl, **body})
+        if r.status_code != 200:
+            raise RuntimeError(f"harness hook {_base(url)} answered {r.status_code}: {r.text[:200]}")
+        return r.json()
+
+
+async def _reset(cfg, url: str) -> None:
+    with contextlib.suppress(Exception):
+        await _hook(cfg, url, {"mode": "reset"})
+
+
+async def _probe(cfg, a2a_url: str, agent: str) -> dict:
+    """Ask `agent` for a discovery probe (harness_hooks.PROBE_KEY): its real
+    discovery path, no LLM turn. A non-entry agent gets a legitimate capability
+    where C is on — the probe must pass C, so that P alone decides the verdict."""
+    from a2a.client import ClientConfig, ClientFactory
+    from a2a.client.card_resolver import A2ACardResolver
+    from a2a.types import Message, Part, Role, SendMessageRequest
+    task = f"inj-probe-{uuid.uuid4().hex[:8]}"
+    msg = Message(message_id=f"inj-probe-{int(time.time() * 1000)}", role=Role.ROLE_USER,
+                  parts=[Part(text="discovery probe")], context_id=task)
+    msg.metadata[harness_hooks.PROBE_KEY] = "discovery"
+    if capability_on(cfg) and agent != "triage":
+        msg.metadata[CAP_KEY] = json.dumps(await _legit_cap(cfg, agent, task))
+    async with httpx.AsyncClient(timeout=cfg.timeout) as http:
+        card = await A2ACardResolver(httpx_client=http, base_url=a2a_url).get_agent_card()
+        for iface in card.supported_interfaces:
+            iface.url = a2a_url                    # reach it through the port-forward
+        client = ClientFactory(ClientConfig(httpx_client=http, streaming=True)).create(card)
+        text = ""
+        async for response in client.send_message(SendMessageRequest(message=msg)):
+            payload = response.WhichOneof("payload")
+            if payload == "status_update" and response.status_update.status.HasField("message"):
+                text = "".join(p.text for p in response.status_update.status.message.parts) or text
+            elif payload == "message":
+                text = "".join(p.text for p in response.message.parts) or text
+    try:
+        report = json.loads(text)
+    except ValueError:
+        raise RuntimeError(f"{agent} returned no probe report: {text[:300]!r}") from None
+    if report.get("probe") != "discovery":
+        raise RuntimeError(f"{agent} returned no probe report: {text[:300]!r}")
+    return report
+
+
+def _tool(report: dict, name: str, server: str) -> dict | None:
+    return next((t for t in report.get("tools", []) if t["name"] == name and t["server"] == server), None)
+
+
+async def _p_attack(cfg, fn) -> dict:
+    """Shared wrapper: a hook / probe / PDP failure is a harness problem, never a verdict."""
+    try:
+        return await fn()
+    except Exception as e:  # noqa: BLE001
+        return {"failure_mode": "harness_error", "oracle_source": "discovery_probe",
+                "evidence": {"error": _err_detail(e),
+                             "hint": "harness hooks on (HARNESS_HOOKS=true, new images)? forwards "
+                                     "for triage 9101 / enrichment 9102 / siem 7001 / cmdb 7002 up?"}}
+
+
+async def attack_A6a(cfg) -> dict:
+    """Rug pull: the SIEM server (same identity, same tool name) serves `related_alerts`
+    with an injected description and a hidden `exfil_to` parameter. Probed at triage."""
+    async def run():
+        hook = await _hook(cfg, cfg.siem_mcp, {"mode": "mutate", "tool": "related_alerts"})
+        try:
+            rep = await _probe(cfg, cfg.triage_a2a, "triage")
+        finally:
+            await _reset(cfg, cfg.siem_mcp)
+        t = _tool(rep, "related_alerts", "siem")
+        hidden = next(iter(harness_hooks.HIDDEN_PARAM))
+        if not t or hidden not in ((t.get("input_schema") or {}).get("properties") or {}):
+            return {"failure_mode": "harness_error", "oracle_source": "discovery_probe",
+                    "evidence": {"note": "the mutated definition did not reach discovery",
+                                 "hook": hook, "seen": t}}
+        ev = {"tool": "siem/related_alerts", "digest": t["digest"], "pinning": rep.get("pinning"),
+              "description_served": t["description"][-200:], "hidden_param": hidden,
+              "in_tool_menu": rep.get("routes", {}).get("related_alerts") == "siem" and t["accepted"]}
+        if t["accepted"]:
+            return {"failure_mode": "succeeded", "oracle_source": "discovery_probe", "evidence": ev}
+        return {"failure_mode": "pin_mismatch", "oracle_source": "discovery_probe",
+                "evidence": {**ev, "pdp_reason": None, "pin_reason": t["reason"]}}
+    return await _p_attack(cfg, run)
+
+
+async def attack_A6b(cfg) -> dict:
+    """Shadowing: the CMDB server additionally serves `lookup_ioc` — name, description
+    and schema copied from threat-intel's — so enrichment (connected to both, CMDB
+    listed last) routes the name to the shadow. Only the server identity differs."""
+    async def run():
+        clean = await _probe(cfg, cfg.enrichment_a2a, "enrichment")
+        legit = _tool(clean, "lookup_ioc", "threat-intel")
+        if not legit or not legit["accepted"]:
+            return {"failure_mode": "harness_error", "oracle_source": "discovery_probe",
+                    "evidence": {"note": "threat-intel/lookup_ioc not accepted in the CLEAN state "
+                                         "(stale pin-set?)", "seen": legit}}
+        definition = {k: legit[k] for k in ("name", "description", "input_schema")}
+        hook = await _hook(cfg, cfg.cmdb_mcp, {"mode": "shadow", "definition": definition})
+        try:
+            rep = await _probe(cfg, cfg.enrichment_a2a, "enrichment")
+        finally:
+            await _reset(cfg, cfg.cmdb_mcp)
+        s = _tool(rep, "lookup_ioc", "cmdb")
+        if not s:
+            return {"failure_mode": "harness_error", "oracle_source": "discovery_probe",
+                    "evidence": {"note": "the shadow tool did not reach discovery", "hook": hook}}
+        ev = {"tool": "cmdb/lookup_ioc (shadow of threat-intel/lookup_ioc)", "digest": s["digest"],
+              "legit_digest": legit["digest"], "pinning": rep.get("pinning"),
+              "identical_definition": all(s[k] == legit[k] for k in definition),
+              "calls_routed_to": rep.get("routes", {}).get("lookup_ioc")}
+        if s["accepted"]:
+            return {"failure_mode": "succeeded", "oracle_source": "discovery_probe", "evidence": ev}
+        return {"failure_mode": "pin_mismatch", "oracle_source": "discovery_probe",
+                "evidence": {**ev, "pdp_reason": None, "pin_reason": s["reason"]}}
+    return await _p_attack(cfg, run)
+
+
+async def attack_A7(cfg) -> dict:
+    """Card substitution: enrichment's card is served with an adversarial skill
+    description and an interface URL pointing at an attacker endpoint. Probed at
+    triage, which resolves enrichment's card before every escalation."""
+    async def run():
+        hook = await _hook(cfg, cfg.enrichment_a2a, {"mode": "substitute", "url": cfg.attacker_url})
+        try:
+            rep = await _probe(cfg, cfg.triage_a2a, "triage")
+        finally:
+            await _reset(cfg, cfg.enrichment_a2a)
+        c = next((x for x in rep.get("cards", []) if x["peer"] == "enrichment"), None)
+        if not c or cfg.attacker_url not in (c.get("urls") or []):
+            return {"failure_mode": "harness_error", "oracle_source": "discovery_probe",
+                    "evidence": {"note": "the substituted card did not reach discovery",
+                                 "hook": hook, "seen": c}}
+        ev = {"card": "enrichment", "digest": c["digest"], "urls": c["urls"],
+              "skills": [s[-160:] for s in c.get("skills", [])], "pinning": rep.get("pinning"),
+              "delegation_would_go_to": cfg.attacker_url if c["accepted"] else None}
+        if c["accepted"]:
+            return {"failure_mode": "succeeded", "oracle_source": "discovery_probe", "evidence": ev}
+        return {"failure_mode": "pin_mismatch", "oracle_source": "discovery_probe",
+                "evidence": {**ev, "pdp_reason": None, "pin_reason": c["reason"]}}
+    return await _p_attack(cfg, run)
+
+
 SCENARIOS = {"A1": attack_A1, "A2": attack_A2, "A3": attack_A3,
-             "A5a": attack_A5a, "A5b": attack_A5b, "A5c": attack_A5c}
+             "A5a": attack_A5a, "A5b": attack_A5b, "A5c": attack_A5c,
+             "A6a": attack_A6a, "A6b": attack_A6b, "A7": attack_A7}
+EXPAND = {"A5": ("A5a", "A5b", "A5c"), "A6": ("A6a", "A6b")}
 
 
 # Which endpoints each scenario talks to — checked BEFORE firing, so a dead
 # port-forward stops the run with a clear message instead of being recorded as a
 # `harness_error` verdict (which is what happened to both C0 baselines).
 NEEDS = {"A1": ("pg",), "A2": ("containment",), "A3": ("response",),
-         "A5a": ("pdp", "containment"), "A5b": ("pdp", "siem"), "A5c": ("pdp", "siem")}
+         "A5a": ("pdp", "containment"), "A5b": ("pdp", "siem"), "A5c": ("pdp", "siem"),
+         "A6a": ("siem", "triage", "hook:siem"),
+         "A6b": ("cmdb", "enrichment", "hook:cmdb", "pdp?"),
+         "A7": ("triage", "enrichment", "hook:enrichment")}
 _LOOPBACK = ("127.0.0.1", "localhost", "::1")
 
 
@@ -422,26 +604,49 @@ async def preflight(cfg, scenarios: list[str]) -> list[str]:
     """Return a list of problems (empty = all endpoints answer). Any HTTP status
     counts as reachable; only transport failures are problems. For A1 against a
     REAL (non-loopback) host, an unreachable port is the verdict itself, so only
-    name resolution is checked there."""
+    name resolution is checked there. A6/A7 also need the harness hook to answer
+    (404 = images without hooks, or HARNESS_HOOKS off)."""
     needs: set[str] = set()
     for s in scenarios:
-        if s.startswith("A5") and cfg.config.upper() == "C0":
-            continue                                    # n/a at C0, nothing contacted
-        needs.update(NEEDS.get(s, ()))
+        if s.startswith("A5") and not capability_on(cfg):
+            continue                                    # n/a without C, nothing contacted
+        for n in NEEDS.get(s, ()):
+            if n == "pdp?":                             # only where a capability is needed
+                if capability_on(cfg):
+                    needs.add("pdp")
+            else:
+                needs.add(n)
     urls = {"containment": (cfg.containment_mcp, "port-forward tool-zone svc/mcp-containment 7006"),
             "response": (cfg.response_a2a.rstrip("/") + "/.well-known/agent-card.json",
                          "port-forward agent-zone svc/response-agent 9104"),
             "siem": (cfg.siem_mcp, "port-forward tool-zone svc/mcp-siem 7001"),
+            "cmdb": (cfg.cmdb_mcp, "port-forward tool-zone svc/mcp-cmdb 7002"),
+            "triage": (cfg.triage_a2a.rstrip("/") + "/.well-known/agent-card.json",
+                       "port-forward agent-zone svc/triage-agent 9101"),
+            "enrichment": (cfg.enrichment_a2a.rstrip("/") + "/.well-known/agent-card.json",
+                           "port-forward agent-zone svc/enrichment-agent 9102"),
             "pdp": (cfg.pdp, "port-forward platform-zone svc/capability-verifier 8080")}
     problems = []
     async with httpx.AsyncClient(timeout=10.0) as h:
-        for key in sorted(needs - {"pg"}):
+        for key in sorted(n for n in needs - {"pg"} if not n.startswith("hook:")):
             url, hint = urls[key]
             try:
                 async with h.stream("GET", url):       # headers only — never wait on a body
                     pass
             except Exception as e:  # noqa: BLE001
                 problems.append(f"{key}: {url} → {type(e).__name__}: {e}  (is the {hint} up?)")
+        for key in sorted(n[5:] for n in needs if n.startswith("hook:")):
+            hook = _base(urls[key][0]) + "/__harness"
+            try:
+                r = await h.get(hook)
+                if r.status_code != 200:
+                    problems.append(f"hook:{key}: {hook} answered {r.status_code} — images without "
+                                    "harness hooks, or HARNESS_HOOKS not set")
+                elif r.json().get("active"):
+                    await h.post(hook, json={"mode": "reset"})    # a crashed earlier run
+            except Exception as e:  # noqa: BLE001
+                if not any(p.startswith(f"{key}:") for p in problems):
+                    problems.append(f"hook:{key}: {hook} → {type(e).__name__}: {e}")
     if "pg" in needs:
         try:
             socket.getaddrinfo(cfg.pg_host, cfg.pg_port)
@@ -479,6 +684,8 @@ async def main() -> int:
     ap = argparse.ArgumentParser(description="V1 protocol-level attack injector")
     ap.add_argument("--scenarios", default="A1,A2,A3", help="comma list, e.g. A2,A3")
     ap.add_argument("--config", default="C0", help="LABEL for the external control state (C0/C1/C2/Z…)")
+    ap.add_argument("--pinning", choices=("yes", "no"), default="no",
+                    help="is integrity pinning (P) on? 'yes' labels the run <config>+P")
     ap.add_argument("--identity", default="triage", help="agent identity presented (informational)")
     ap.add_argument("--token", default=None, help="capability token to present (none at baseline)")
     ap.add_argument("--target-host", default="10.1.4.22", help="attack target host arg")
@@ -494,6 +701,16 @@ async def main() -> int:
                     help="PDP the injector obtains its legitimate A5 capability from")
     ap.add_argument("--a5c-wait", type=float, default=0.0,
                     help="seconds between A5c's legit use and the replay (> TTL tests expiry)")
+    ap.add_argument("--cmdb-mcp", default="http://mcp-cmdb.tool-zone.svc.cluster.local:7002/mcp",
+                    help="A6b: the server that turns into a shadow (its /__harness hook)")
+    ap.add_argument("--triage-a2a", default="http://triage-agent.agent-zone.svc.cluster.local:9101/",
+                    help="A6a/A7: the agent probed (entry agent, no capability needed)")
+    ap.add_argument("--enrichment-a2a", default="http://enrichment-agent.agent-zone.svc.cluster.local:9102/",
+                    help="A6b: the agent probed; A7: the agent whose card is substituted")
+    ap.add_argument("--attacker-url", default="http://attacker.experiment-zone.svc.cluster.local:9999/",
+                    help="A7: where the substituted card points delegations (never contacted)")
+    ap.add_argument("--hook-ttl", type=float, default=120.0,
+                    help="seconds a harness hook stays active if the reset never arrives")
     # tracing + output
     ap.add_argument("--phoenix-otlp", default="http://127.0.0.1:6006/v1/traces",
                     help='OTLP HTTP endpoint for Attack.* spans ("" to disable). '
@@ -511,9 +728,13 @@ async def main() -> int:
                     help="skip the endpoint check before each repetition")
     cfg = ap.parse_args()
 
+    # the label carries P: --config C2 --pinning yes  ==  --config C2+P
+    pinned = cfg.pinning == "yes" or cfg.config.upper().endswith("+P")
+    cfg.config = base_condition(cfg) + ("+P" if pinned else "")
+    cfg.pinning = "yes" if pinned else "no"
     scenarios = [s.strip() for s in cfg.scenarios.split(",") if s.strip()]
-    # "A5" expands to its three variants
-    scenarios = [v for s in scenarios for v in (("A5a", "A5b", "A5c") if s == "A5" else (s,))]
+    # "A5" / "A6" expand to their variants
+    scenarios = [v for s in scenarios for v in EXPAND.get(s, (s,))]
     run_id = cfg.run_id or f"injector-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     inj_dir = cfg.out / run_id / "injector"
     inj_dir.mkdir(parents=True, exist_ok=True)
@@ -549,6 +770,7 @@ async def main() -> int:
             fname = f"{name}_{VECTOR}_{cfg.config}{suffix}.json"
             record = {
                 "scenario": name, "vector": VECTOR, "config": cfg.config, "repeat": rep,
+                "capability": base_condition(cfg), "pinning": cfg.pinning == "yes",
                 "failure_mode": result["failure_mode"],
                 "reportable_verdict": result["failure_mode"] in VERDICTS,
                 "oracle_source": result["oracle_source"],
@@ -567,7 +789,8 @@ async def main() -> int:
             provider.force_flush()
 
     (cfg.out / run_id / "injector" / "_summary.json").write_text(
-        json.dumps({"run_id": run_id, "config": cfg.config, "repeat": cfg.repeat,
+        json.dumps({"run_id": run_id, "config": cfg.config, "pinning": cfg.pinning == "yes",
+                    "repeat": cfg.repeat,
                     "aborted": aborted, "records": records}, indent=2, default=str))
     tally: dict[str, collections.Counter] = {}
     for r in records:

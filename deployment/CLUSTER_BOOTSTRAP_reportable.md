@@ -29,11 +29,13 @@ Hyperstack has no cluster hibernate → the cluster is deleted when idle and
 recreated. Everything inside is ephemeral; the GHCR images and the `model-storage`
 S3 bucket persist. Build + push your own private images before step 4.
 
-> **GPU node.** The n = 1000 measurement series runs on **one H200 141 GB** (NVL/PCIe
-> or SXM — same card for the whole series), BF16, no quantization; the n = 30 pilot ran
-> on an A100 80 GB. The manifests are GPU-agnostic (`nvidia.com/gpu: 1`); the GPU type
-> is a fixed experimental parameter, recorded per run by `run_experiment.py`. Runs from
-> different GPUs are not comparable. Drive order: `experiments/RUN_C0_C1_C2_STEPS.md`.
+> **GPU node.** The n = 1000 measurement series runs on **one A100 80 GB** (PCIe), BF16,
+> no quantization: ~244 k tokens of KV cache, at concurrency 8 (chosen by the sweep).
+> The H200 is only offered as an 8-GPU SXM5 node, and an H100 PCIe has about the same
+> memory and bandwidth as the A100 at ~1.7× the price, so neither pays off here. The
+> manifests are GPU-agnostic (`nvidia.com/gpu: 1`); the GPU type is a fixed experimental
+> parameter, recorded per run by `run_experiment.py`. Runs from different GPUs are not
+> comparable. Drive order: `experiments/RUN_C0_C1_C2_STEPS.md`.
 
 ## What is recreated every time
 - The GPU worker's container-storage relocation to the big disk (step 2)
@@ -90,7 +92,7 @@ spec:
 EOF
 kubectl -n kube-system wait --for=condition=Ready pod/node-cleaner --timeout=120s
 ```
-**On a new node flavor (e.g. the first H200 cluster), check the disk layout first** —
+**On a new node flavor (a GPU type you haven't used before), check the disk layout first** —
 the relocation below assumes a big disk mounted at `/ephemeral`:
 ```bash
 kubectl -n kube-system exec node-cleaner -- chroot /host lsblk -o NAME,SIZE,MOUNTPOINT
@@ -220,7 +222,7 @@ kubectl -n platform-zone rollout status deploy/vllm --timeout=25m
 kubectl -n platform-zone port-forward svc/vllm 8000:8000 &
 curl -s localhost:8000/v1/models     # should list Qwen/Qwen3.8-27B
 ```
-How much KV cache the GPU leaves for requests (H200 BF16: far more than the A100's) —
+How much KV cache the GPU leaves for requests (A100 80 GB, BF16: `244,394 tokens`) —
 this bounds the concurrency the sweep can reach:
 ```bash
 kubectl -n platform-zone logs deploy/vllm | grep -iE "KV cache size|Maximum concurrency"

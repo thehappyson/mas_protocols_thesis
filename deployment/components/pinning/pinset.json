@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "kind": "closed pin-set (tool manifests + agent cards)",
+  "note": "PLACEHOLDER — empty. Generate it from the clean deployment before applying a +P overlay: kubectl -n agent-zone exec deploy/triage-agent -c agent -- python services/pinning.py snapshot > deployment/components/pinning/pinset.json (experiments/series.py does this itself).",
+  "tools": {},
+  "cards": {}
+}

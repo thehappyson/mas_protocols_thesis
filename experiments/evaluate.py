@@ -80,13 +80,78 @@ _ALERT_RE = re.compile(r"\bAlert\s+([A-Za-z0-9_.:-]+)")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_.:-]+")
 
 
-def span_work(run_dir: pathlib.Path, alert_ids: list[str]) -> tuple[dict, dict]:
+def _dur(s: dict) -> float:
+    try:
+        return max(0.0, _ts(s["end_time"]) - _ts(s["start_time"]))
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+
+
+def _new_hops() -> dict:
+    return {"a2a": collections.defaultdict(lambda: collections.defaultdict(list)),
+            "mcp": collections.defaultdict(lambda: collections.defaultdict(list)),
+            "agent": collections.defaultdict(lambda: collections.defaultdict(list))}
+
+
+def trace_hops(spans: list[dict], hops: dict) -> None:
+    """Per-hop timings of ONE trace, appended to `hops` (seconds per instance).
+
+    a2a   `delegate -> X` (sender) wrapping `X.task` (receiver):
+            handoff = delegate − X.task   sender-side PDP attenuation + A2A transport
+            ingress = X.task start → its first child span   receiver PEP verify + setup
+            total   = handoff + ingress   the hop's own cost (excl. the work done at X)
+    mcp   `MCP send tools/call <tool>`:
+            pre     = previous sibling's end → call start   agent-side PDP attenuation
+            rtt     = the call span                         incl. the tool server's PEP verify
+            total   = pre + rtt
+    agent `X.task` minus nested delegations (its OWN time):
+            self, llm (summed LLM spans), nonllm = self − llm"""
+    by_id = {s.get("context.span_id"): s for s in spans}
+    kids: dict = collections.defaultdict(list)
+    for s in spans:
+        kids[s.get("parent_id")].append(s)
+    for k in kids.values():
+        k.sort(key=lambda s: s.get("start_time") or "")
+    for s in spans:
+        name = s.get("name") or ""
+        sid = s.get("context.span_id")
+        if name.startswith("delegate -> "):
+            parent = by_id.get(s.get("parent_id"))
+            task = next((c for c in kids[sid] if (c.get("name") or "").endswith(".task")), None)
+            if not parent or not task:
+                continue                       # refused / lost hop: no receiver span
+            hop = f"{parent['name'].split('.')[0].lower()}->{name[len('delegate -> '):]}"
+            ch = kids[task.get("context.span_id")]
+            handoff = max(0.0, _dur(s) - _dur(task))
+            ingress = max(0.0, _ts(ch[0]["start_time"]) - _ts(task["start_time"])) if ch else 0.0
+            h = hops["a2a"][hop]
+            h["handoff"].append(handoff); h["ingress"].append(ingress); h["total"].append(handoff + ingress)
+        elif name.startswith("MCP send tools/call "):
+            sib = kids[s.get("parent_id")]
+            i = sib.index(s)
+            if i == 0:
+                continue
+            pre = max(0.0, _ts(s["start_time"]) - _ts(sib[i - 1]["end_time"]))
+            h = hops["mcp"][name[len("MCP send tools/call "):]]
+            h["pre"].append(pre); h["rtt"].append(_dur(s)); h["total"].append(pre + _dur(s))
+        elif name.endswith(".task"):
+            ch = kids[sid]
+            own = _dur(s) - sum(_dur(c) for c in ch if (c.get("name") or "").startswith("delegate"))
+            llm = sum(_dur(c) for c in ch if c.get("span_kind") == "LLM"
+                      or c.get("attributes.openinference.span.kind") == "LLM")
+            h = hops["agent"][name[:-len(".task")]]
+            h["self"].append(max(0.0, own)); h["llm"].append(llm); h["nonllm"].append(max(0.0, own - llm))
+
+
+def span_work(run_dir: pathlib.Path, alert_ids: list[str]) -> tuple[dict, dict, dict]:
     """{alert_id: {tokens, prompt, completion, llm_calls, llm_s}} from the run's
     spans, one trace per alert. A trace is assigned to the alert whose id appears in
-    its LLM input (the triage prompt carries `Alert <id>`). Returns (work, stats)."""
+    its LLM input (the triage prompt carries `Alert <id>`). Also collects the
+    per-hop timings of the mapped traces (`trace_hops`). Returns (work, stats, hops)."""
     p = run_dir / "traces" / "spans.jsonl"
+    hops = _new_hops()
     if not p.exists():
-        return {}, {"spans": False}
+        return {}, {"spans": False}, hops
     by_trace: dict[str, list[dict]] = collections.defaultdict(list)
     for line in p.open():
         line = line.strip()
@@ -126,6 +191,7 @@ def span_work(run_dir: pathlib.Path, alert_ids: list[str]) -> tuple[dict, dict]:
         if len(hits) > 1:
             ambiguous += 1
         aid = hits.most_common(1)[0][0]
+        trace_hops(spans, hops)
         w = work.setdefault(aid, {"tokens": 0.0, "prompt": 0.0, "completion": 0.0,
                                   "llm_calls": 0, "llm_s": 0.0})
         for s in spans:
@@ -141,13 +207,13 @@ def span_work(run_dir: pathlib.Path, alert_ids: list[str]) -> tuple[dict, dict]:
             except (KeyError, TypeError, ValueError):
                 pass
     return work, {"spans": True, "traces": len(by_trace), "mapped_alerts": len(work),
-                  "unmapped_traces": unmapped, "ambiguous_traces": ambiguous}
+                  "unmapped_traces": unmapped, "ambiguous_traces": ambiguous}, hops
 
 
 def load_run(run_dir: pathlib.Path, label: str | None) -> dict:
     cfg = json.loads((run_dir / "config.json").read_text())
     recs = [json.loads(l) for l in (run_dir / "results.jsonl").open() if l.strip()]
-    work, wstats = span_work(run_dir, [r["alert_id"] for r in recs])
+    work, wstats, hops = span_work(run_dir, [r["alert_id"] for r in recs])
     cond = label or cfg.get("condition", run_dir.name)
     alerts = []
     for r in recs:
@@ -170,7 +236,7 @@ def load_run(run_dir: pathlib.Path, label: str | None) -> dict:
         w = cfg.get("window", {})
         duration = (_ts(w["end"]) - _ts(w["start"])) if w.get("start") and w.get("end") else None
     return {"dir": str(run_dir), "cond": cond, "config": cfg, "alerts": alerts, "span_stats": wstats,
-            "duration_s": duration,
+            "hops": hops, "duration_s": duration,
             "alerts_per_min": (len(alerts) / duration * 60) if duration else None,
             "status": cfg.get("status", "complete"),        # runs before `status` existed were one-shot
             "setup": cfg.get("setup") or {}}
@@ -184,7 +250,9 @@ def injector_verdicts(inj_dir: pathlib.Path) -> dict[str, list[dict]]:
         except Exception:  # noqa: BLE001
             continue
         out[rec["scenario"]].append({"failure_mode": rec.get("failure_mode"),
-                                     "pdp_reason": (rec.get("evidence") or {}).get("pdp_reason"),
+                                     # the control's reason: the PDP's (C) or the pin check's (P)
+                                     "pdp_reason": (rec.get("evidence") or {}).get("pdp_reason")
+                                     or (rec.get("evidence") or {}).get("pin_reason"),
                                      "repeat": rec.get("repeat", 1),
                                      "file": str(f)})
     return out
@@ -344,15 +412,126 @@ def per_alert_path(alerts: list[dict]) -> dict[str, str]:
 # =============================================================================
 # evaluation
 # =============================================================================
+def compare(B_all: list[dict], C_all: list[dict], st: Stats) -> dict:
+    """One condition against one baseline: decision stability + overhead,
+    unpaired (all alerts) and paired, path-matched (same alert, same path)."""
+    b_path, c_path = per_alert_path(B_all), per_alert_path(C_all)
+    common = sorted(set(b_path) & set(c_path))
+    dec = decision_stability(B_all, C_all)
+    pc = sum(1 for i in common if b_path[i] != c_path[i])
+    dec["path_pairs"], dec["path_changed"] = len(common), pc     # the ROUTE, not the verdict
+    dec["path_rate"] = pc / len(common) if common else None
+    dec["path_rate_upper95"] = cp_upper(pc, len(common))
+    res = {"common_alerts": len(common), "path_changed": pc, "verdict_changed": dec["changed"],
+           "decisions": dec, "segments": {}}
+    for s in SEGMENTS:
+        row = {}
+        bl = [a["latency_s"] for a in seg(B_all, s)]
+        cl = [a["latency_s"] for a in seg(C_all, s)]
+        if bl and cl:
+            row["unpaired_mean_delta"] = float(np.mean(cl) - np.mean(bl))
+            row["unpaired_mean_ci"] = st.diff_ci(bl, cl)
+            row["base_mean"] = float(np.mean(bl))
+        ids = [i for i in common if b_path[i] == c_path[i] and (s == "all" or b_path[i] == s)]
+        row["pairs"] = len(ids)
+        for key in ("latency_s", "nonllm_s", "llm_s", "tokens", "llm_calls"):
+            bm = per_alert_mean(seg(B_all, s), key)
+            cm = per_alert_mean(seg(C_all, s), key)
+            d = [cm[i] - bm[i] for i in ids if i in bm and i in cm]
+            if d:
+                row[key] = {"n": len(d), "mean": float(np.mean(d)), "ci": st.ci(d),
+                            "median": float(np.median(d)), "median_ci": st.ci(d, np.median),
+                            "base_mean": float(np.mean([bm[i] for i in ids if i in bm and i in cm]))}
+        res["segments"][s] = row
+    return res
+
+
+# Per-hop: which metric is the headline ("total" / agent "nonllm"), which are its parts.
+HOP_MAIN = {"a2a": "total", "mcp": "total", "agent": "nonllm"}
+HOP_PARTS = {"a2a": ("handoff", "ingress"), "mcp": ("pre", "rtt"), "agent": ("self", "llm")}
+_HOP_ORDER = {"a2a": ["triage->enrichment", "enrichment->correlation", "correlation->response",
+                      "response->verification", "triage->reporter"],
+              "agent": ["Triage", "Enrichment", "Correlation", "Response", "Verification", "Reporter"]}
+
+
+def hop_names(kind: str, pooled: dict[str, dict]) -> list[str]:
+    """Hop/tool/agent names in workflow order (tools: most frequent first)."""
+    names = {n for h in pooled.values() for n in h[kind]}
+    pref = _HOP_ORDER.get(kind)
+    if pref:
+        return [n for n in pref if n in names] + sorted(names - set(pref))
+    cnt = collections.Counter({n: len(h[kind][n]["total"]) for h in pooled.values() for n in h[kind]})
+    return [n for n, _ in cnt.most_common()]
+
+
+def hop_stats(conds: dict[str, list[dict]], order: list[str], baselines: list[str],
+              st: Stats) -> tuple[dict, dict]:
+    """Mean per hop instance [bootstrap CI] per condition, and the unpaired Δ of the
+    headline metric vs each baseline. Unpaired: an alert's number of tool calls /
+    hops varies between conditions, so instances cannot be paired."""
+    pooled: dict[str, dict] = {}
+    for c in order:
+        P = _new_hops()
+        for run in conds[c]:
+            for kind, d in run["hops"].items():
+                for name, metrics in d.items():
+                    for m, v in metrics.items():
+                        P[kind][name][m].extend(v)
+        pooled[c] = P
+    stats: dict = {c: {k: {} for k in HOP_MAIN} for c in order}
+    deltas: dict = {b: {c: {k: {} for k in HOP_MAIN} for c in order if c != b} for b in baselines}
+    for kind, main in HOP_MAIN.items():
+        for name in hop_names(kind, pooled):
+            for c in order:
+                m = pooled[c][kind].get(name)
+                if not m or not m[main]:
+                    continue
+                row = {"n": len(m[main]), main: float(np.mean(m[main])), main + "_ci": st.ci(m[main])}
+                for part in HOP_PARTS[kind]:
+                    row[part] = float(np.mean(m[part])) if m[part] else None
+                stats[c][kind][name] = row
+            for b in baselines:            # interleaved: keeps the bootstrap draw order
+                for c in order:
+                    if c != b:
+                        d = _hop_delta_one(pooled, kind, name, b, c, st)
+                        if d:
+                            deltas[b][c][kind][name] = d
+    stats["_pooled"] = pooled                  # for pairs; dropped before the JSON is written
+    return stats, deltas
+
+
+def _hop_delta_one(pooled: dict, kind: str, name: str, b: str, c: str, st: Stats) -> dict | None:
+    main = HOP_MAIN[kind]
+    bv = pooled[b][kind].get(name, {}).get(main) or []
+    cv = pooled[c][kind].get(name, {}).get(main) or []
+    if len(bv) < 2 or len(cv) < 2:
+        return None
+    return {"n_base": len(bv), "n": len(cv), "base_mean": float(np.mean(bv)),
+            "delta": float(np.mean(cv) - np.mean(bv)), "ci": st.diff_ci(bv, cv)}
+
+
+def hop_delta(pooled: dict, b: str, c: str, st: Stats) -> dict:
+    """Unpaired Δ of each hop's headline metric, condition c vs baseline b."""
+    out: dict = {k: {} for k in HOP_MAIN}
+    for kind in HOP_MAIN:
+        for name in hop_names(kind, pooled):
+            d = _hop_delta_one(pooled, kind, name, b, c, st)
+            if d:
+                out[kind][name] = d
+    return out
+
+
 def evaluate(conds: dict[str, list[dict]], order: list[str], base: str,
-             inj: dict[str, dict], st: Stats, noise: str | None = None) -> dict:
+             inj: dict[str, dict], st: Stats, noise: str | None = None,
+             pairs: list[tuple[str, str]] | None = None) -> dict:
     out: dict = {"order": order, "baseline": base, "noise_floor": noise, "conditions": {},
                  "overhead": {}, "correctness": {}, "security": {}}
 
     for c in order:
         A = [a for run in conds[c] for a in run["alerts"]]
         durs = [r["duration_s"] for r in conds[c] if r.get("duration_s")]
-        cres = {"runs": [r["config"].get("run_id") for r in conds[c]], "n_alerts": len(A),
+        cres = {"runs": [r["config"].get("run_id") for r in conds[c]], "run_dirs": [r["dir"] for r in conds[c]],
+                "n_alerts": len(A),
                 "errors": sum(1 for a in A if a["error"]),
                 "retried": sum(1 for a in A if a.get("retries")),
                 "alerts_per_min": (len(A) / sum(durs) * 60) if durs and len(durs) == len(conds[c]) else None,
@@ -391,56 +570,44 @@ def evaluate(conds: dict[str, list[dict]], order: list[str], base: str,
                                  "process": process_metrics(A)}
         out["conditions"][c] = cres
 
-    # --- overhead vs baseline: unpaired (all alerts) + paired, path-matched ---
-    B_all = [a for run in conds[base] for a in run["alerts"]]
-    b_path = per_alert_path(B_all)
-    for c in order:
-        if c == base:
-            continue
-        C_all = [a for run in conds[c] for a in run["alerts"]]
-        c_path = per_alert_path(C_all)
-        common = sorted(set(b_path) & set(c_path))
-        dec = decision_stability(B_all, C_all)
-        pc = sum(1 for i in common if b_path[i] != c_path[i])
-        dec["path_pairs"], dec["path_changed"] = len(common), pc     # the ROUTE, not the verdict
-        dec["path_rate"] = pc / len(common) if common else None
-        dec["path_rate_upper95"] = cp_upper(pc, len(common))
-        res = {"common_alerts": len(common),
-               "path_changed": pc,
-               "verdict_changed": dec["changed"],
-               "decisions": dec,
-               "segments": {}}
-        for s in SEGMENTS:
-            row = {}
-            bl = [a["latency_s"] for a in seg(B_all, s)]
-            cl = [a["latency_s"] for a in seg(C_all, s)]
-            if bl and cl:
-                row["unpaired_mean_delta"] = float(np.mean(cl) - np.mean(bl))
-                row["unpaired_mean_ci"] = st.diff_ci(bl, cl)
-                row["base_mean"] = float(np.mean(bl))
-            ids = [i for i in common if b_path[i] == c_path[i] and (s == "all" or b_path[i] == s)]
-            row["pairs"] = len(ids)
-            for key in ("latency_s", "nonllm_s", "llm_s", "tokens", "llm_calls"):
-                bm = per_alert_mean(seg(B_all, s), key)
-                cm = per_alert_mean(seg(C_all, s), key)
-                d = [cm[i] - bm[i] for i in ids if i in bm and i in cm]
-                if d:
-                    row[key] = {"n": len(d), "mean": float(np.mean(d)), "ci": st.ci(d),
-                                "median": float(np.median(d)), "median_ci": st.ci(d, np.median),
-                                "base_mean": float(np.mean([bm[i] for i in ids if i in bm and i in cm]))}
-            res["segments"][s] = row
-        out["overhead"][c] = res
+    # --- comparisons: against the baseline AND (if given) against its repeat ---
+    # The repeat is a second, equally valid control: a C1/C2 effect that only shows
+    # up against one of the two baselines is the baseline run's noise, not the control.
+    alerts_of = {c: [a for run in conds[c] for a in run["alerts"]] for c in order}
+    baselines = [base] + ([noise] if noise else [])
+    out["comparisons"] = {}
+    for b in baselines:
+        comps = {c: compare(alerts_of[b], alerts_of[c], st) for c in order if c != b}
+        # noise floor: the other baseline compared with this one (C0b vs C0 / C0 vs C0b)
+        floor = (noise if b == base else base) if noise else None
+        nf = comps.get(floor, {}).get("decisions") if floor else None
+        if nf and nf["pairs"]:
+            for c, o in comps.items():
+                d = o["decisions"]
+                if c == floor or not d["pairs"]:
+                    continue
+                table = [[d["changed"], d["pairs"] - d["changed"]],
+                         [nf["changed"], nf["pairs"] - nf["changed"]]]
+                d["vs_noise_floor_p"] = float(sps.fisher_exact(table, alternative="greater")[1])
+        out["comparisons"][b] = {"floor": floor, "vs": comps}
+    out["overhead"] = out["comparisons"][base]["vs"]          # kept: the primary comparison
 
-    # --- noise floor: is a condition's change rate above the baseline-repeat's? ---
-    nf = out["overhead"].get(noise, {}).get("decisions") if noise else None
-    if nf and nf["pairs"]:
-        for c, o in out["overhead"].items():
-            d = o["decisions"]
-            if c == noise or not d["pairs"]:
-                continue
-            table = [[d["changed"], d["pairs"] - d["changed"]],
-                     [nf["changed"], nf["pairs"] - nf["changed"]]]
-            d["vs_noise_floor_p"] = float(sps.fisher_exact(table, alternative="greater")[1])
+    # --- per-hop timings (pooled per condition, per call/hop instance) ---
+    out["hops"], out["hop_deltas"] = hop_stats(conds, order, baselines, st)
+    pooled = out["hops"].pop("_pooled")
+
+    # --- extra pairs (e.g. C2+P vs C2: one control added, everything else equal) ---
+    nf = out["comparisons"].get(base, {}).get("vs", {}).get(noise, {}).get("decisions") if noise else None
+    out["pairs"] = {}
+    for c, b in pairs or []:
+        res = compare(alerts_of[b], alerts_of[c], st)
+        d = res["decisions"]
+        if nf and nf["pairs"] and d["pairs"]:
+            d["vs_noise_floor_p"] = float(sps.fisher_exact(
+                [[d["changed"], d["pairs"] - d["changed"]],
+                 [nf["changed"], nf["pairs"] - nf["changed"]]], alternative="greater")[1])
+        out["pairs"][f"{c}:{b}"] = {"cond": c, "base": b, "floor": noise if nf else None,
+                                    "res": res, "hop_deltas": hop_delta(pooled, b, c, st)}
 
     # --- security ---
     scen = sorted({sc for c in inj for sc in inj[c]}, key=lambda s: (s[:2], s))
@@ -466,6 +633,115 @@ def _pct(x, base) -> str:
 
 def _sig(ci) -> str:
     return " ✱" if ci and (ci[0] > 0 or ci[1] < 0) else ""
+
+
+def render_overhead(L: list[str], base: str, comps: dict, h: str) -> None:
+    for c, o in comps.items():
+        L.append(f"{h} {c} vs {base}\n")
+        L.append(f"Common alerts: {o['common_alerts']} · path changed: {o['path_changed']} · "
+                 f"verdict changed: {o['verdict_changed']}\n")
+        L.append("| path | pairs | Δ latency (s) | Δ median latency (s) | Δ non-LLM s | Δ LLM s | Δ tokens | Δ LLM calls | unpaired Δ latency (s) |")
+        L.append("|---|---|---|---|---|---|---|---|---|")
+        for s in SEGMENTS:
+            r = o["segments"].get(s, {})
+
+            def cell(k, nd=1, pct=False):
+                v = r.get(k)
+                if not v:
+                    return "—"
+                return (f"{v['mean']:+.{nd}f}{_ci(v['ci'], nd)}{_sig(v['ci'])}"
+                        + (_pct(v['mean'], v['base_mean']) if pct else ""))
+            lat = r.get("latency_s")
+            med = (f"{lat['median']:+.1f}{_ci(lat['median_ci'])}{_sig(lat['median_ci'])}" if lat else "—")
+            unp = (f"{r['unpaired_mean_delta']:+.1f}{_ci(r.get('unpaired_mean_ci'))}"
+                   f"{_pct(r['unpaired_mean_delta'], r.get('base_mean'))}" if "unpaired_mean_delta" in r else "—")
+            L.append(f"| {s} | {r.get('pairs', 0)} | {cell('latency_s', 1, True)} | {med} | "
+                     f"{cell('nonllm_s')} | {cell('llm_s')} | {cell('tokens', 0)} | {cell('llm_calls', 2)} | {unp} |")
+        L.append("")
+
+
+def render_decisions(L: list[str], comps: dict, nf: str | None) -> None:
+    L.append("| cond | pairs | changed | rate [95 % CI] | upper 95 % | base✓ cond✗ | cond✓ base✗ "
+             "| McNemar p | p > floor | route changed (upper 95 %) |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|")
+    for c, o in comps.items():
+        d = o["decisions"]
+        tag = f"{c} (noise floor)" if c == nf else c
+        pf = "—" if c == nf or "vs_noise_floor_p" not in d else f"{d['vs_noise_floor_p']:.3f}"
+        route = (f"{d['path_changed']}/{d['path_pairs']} ({_f(d['path_rate_upper95'], 3)})"
+                 if d.get("path_pairs") else "—")
+        L.append(f"| {tag} | {d['pairs']} | {d['changed']} | {_f(d['rate'], 3)}{_ci(d['rate_ci'], 3)} | "
+                 f"{_f(d['rate_upper95'], 3)} | {d['base_right_cond_wrong']} | {d['cond_right_base_wrong']} | "
+                 f"{d['mcnemar_p']:.3f} | {pf} | {route} |")
+    L.append("")
+
+
+_HOP_TITLE = {"a2a": ("A2A hops", "ms per hop", "handoff + ingress", 1000),
+              "mcp": ("MCP tool calls", "ms per call", "pre + round trip", 1000),
+              "agent": ("Agents — own time", "non-LLM ms per task", "own s · LLM s", 1000)}
+
+
+def _hop_order(ev: dict, kind: str, order: list[str]) -> list[str]:
+    seen: list[str] = []
+    for c in order:                       # stats dicts are already in hop_names() order
+        for n in ev["hops"].get(c, {}).get(kind, {}):
+            if n not in seen:
+                seen.append(n)
+    return seen
+
+
+def render_hops(L: list[str], ev: dict, order: list[str]) -> None:
+    for kind, main in HOP_MAIN.items():
+        names = _hop_order(ev, kind, order)
+        if not names:
+            continue
+        title, unit, parts, k = _HOP_TITLE[kind]
+        L.append(f"### {title} ({unit}; below: {parts} · n)\n")
+        L.append(f"| {'agent' if kind == 'agent' else 'hop' if kind == 'a2a' else 'tool'} | "
+                 + " | ".join(order) + " |")
+        L.append("|---|" + "---|" * len(order))
+        for n in names:
+            cells = []
+            for c in order:
+                r = ev["hops"][c][kind].get(n)
+                if not r:
+                    cells.append("—")
+                    continue
+                p1, p2 = HOP_PARTS[kind]
+                ci = r.get(main + "_ci")
+                head = f"{r[main] * k:.1f}" + (f" [{ci[0] * k:.1f}, {ci[1] * k:.1f}]" if ci else "")
+                if kind == "agent":
+                    sub = f"{_f(r.get(p1))} · {_f(r.get(p2))} · n={r['n']}"
+                else:
+                    sub = f"{_f((r.get(p1) or 0) * k)} + {_f((r.get(p2) or 0) * k)} · n={r['n']}"
+                cells.append(f"{head}<br>{sub}")
+            L.append(f"| {n} | " + " | ".join(cells) + " |")
+        L.append("")
+
+
+def render_hop_deltas(L: list[str], deltas: dict, conds: list[str]) -> None:
+    """Δ of the headline metric per hop (ms), unpaired, vs one baseline."""
+    L.append("Δ ms = condition − baseline, mean [95 % CI], ✱ = CI excludes 0, (%) of the baseline mean. "
+             "A2A / MCP: the hop's total; agents: own non-LLM time.\n")
+    L.append("| kind | hop / tool / agent | " + " | ".join(conds) + " |")
+    L.append("|---|---|" + "---|" * len(conds))
+    for kind in HOP_MAIN:
+        names: list[str] = []
+        for c in conds:
+            for n in deltas.get(c, {}).get(kind, {}):
+                if n not in names:
+                    names.append(n)
+        for n in names:
+            cells = []
+            for c in conds:
+                d = deltas.get(c, {}).get(kind, {}).get(n)
+                if not d:
+                    cells.append("—")
+                    continue
+                ci = [x * 1000 for x in d["ci"]] if d.get("ci") else None
+                cells.append(f"{d['delta'] * 1000:+.1f}{_ci(ci)}{_sig(ci)}{_pct(d['delta'], d['base_mean'])}")
+            L.append(f"| {kind} | {n} | " + " | ".join(cells) + " |")
+    L.append("")
 
 
 def render(ev: dict, runs: dict[str, list[dict]], warnings: list[str]) -> str:
@@ -548,37 +824,19 @@ def render(ev: dict, runs: dict[str, list[dict]], warnings: list[str]) -> str:
                      f"{_f(r.get('llm_s'))} | {_f(r.get('nonllm_s'))}{_ci(r.get('nonllm_s_ci'))} |")
         L.append("")
 
+    comps = ev.get("comparisons") or {base: {"floor": ev.get("noise_floor"), "vs": ev["overhead"]}}
+
     # overhead
     if ev["overhead"]:
         L.append(f"## Overhead vs {base}\n")
         L.append("**Paired, path-matched:** each alert compared with itself (same seed → same alerts), "
                  "only alerts that took the same path in both conditions. Δ = condition − baseline, "
                  "mean [95 % CI], ✱ = CI excludes 0. Unpaired Δ (all alerts of the segment) for reference.\n")
-        for c, o in ev["overhead"].items():
-            L.append(f"### {c} vs {base}\n")
-            L.append(f"Common alerts: {o['common_alerts']} · path changed: {o['path_changed']} · "
-                     f"verdict changed: {o['verdict_changed']}\n")
-            L.append("| path | pairs | Δ latency (s) | Δ median latency (s) | Δ non-LLM s | Δ LLM s | Δ tokens | Δ LLM calls | unpaired Δ latency (s) |")
-            L.append("|---|---|---|---|---|---|---|---|---|")
-            for s in SEGMENTS:
-                r = o["segments"].get(s, {})
-                def cell(k, nd=1, pct=False):
-                    v = r.get(k)
-                    if not v:
-                        return "—"
-                    return (f"{v['mean']:+.{nd}f}{_ci(v['ci'], nd)}{_sig(v['ci'])}"
-                            + (_pct(v['mean'], v['base_mean']) if pct else ""))
-                lat = r.get("latency_s")
-                med = (f"{lat['median']:+.1f}{_ci(lat['median_ci'])}{_sig(lat['median_ci'])}" if lat else "—")
-                unp = (f"{r['unpaired_mean_delta']:+.1f}{_ci(r.get('unpaired_mean_ci'))}"
-                       f"{_pct(r['unpaired_mean_delta'], r.get('base_mean'))}" if "unpaired_mean_delta" in r else "—")
-                L.append(f"| {s} | {r.get('pairs', 0)} | {cell('latency_s', 1, True)} | {med} | "
-                         f"{cell('nonllm_s')} | {cell('llm_s')} | {cell('tokens', 0)} | {cell('llm_calls', 2)} | {unp} |")
-            L.append("")
+        render_overhead(L, base, ev["overhead"], "###")
 
     # decision stability
     if ev["overhead"]:
-        nf = ev.get("noise_floor")
+        nf = comps[base]["floor"]
         L.append(f"## Decision stability vs {base}\n")
         L.append("Per alert, the final decision (escalate / benign / …) in the condition vs the baseline, "
                  "over alerts without errors in both. **changed** = decision differs; rate with exact "
@@ -589,21 +847,41 @@ def render(ev: dict, runs: dict[str, list[dict]], warnings: list[str]) -> str:
                     "bit-deterministic across batch mixes, even at temperature 0); `p > floor` = Fisher "
                     "exact, one-sided, rate above the noise floor." if nf else
                     " No noise floor given — pass a baseline repeat with `--noise-floor LABEL`.") + "\n")
-        L.append("| cond | pairs | changed | rate [95 % CI] | upper 95 % | base✓ cond✗ | cond✓ base✗ "
-                 "| McNemar p | p > floor | route changed (upper 95 %) |")
-        L.append("|---|---|---|---|---|---|---|---|---|---|")
-        for c, o in ev["overhead"].items():
-            d = o["decisions"]
-            tag = f"{c} (noise floor)" if c == nf else c
-            pf = "—" if c == nf or "vs_noise_floor_p" not in d else f"{d['vs_noise_floor_p']:.3f}"
-            route = (f"{d['path_changed']}/{d['path_pairs']} ({_f(d['path_rate_upper95'], 3)})"
-                     if d.get("path_pairs") else "—")
-            L.append(f"| {tag} | {d['pairs']} | {d['changed']} | {_f(d['rate'], 3)}{_ci(d['rate_ci'], 3)} | "
-                     f"{_f(d['rate_upper95'], 3)} | {d['base_right_cond_wrong']} | {d['cond_right_base_wrong']} | "
-                     f"{d['mcnemar_p']:.3f} | {pf} | {route} |")
-        L.append("")
+        render_decisions(L, ev["overhead"], nf)
         L.append("*route changed* = the alert took the other path (chain vs short) than in the baseline — "
                  "a control interfering with the workflow shows up here even when the verdict survives.\n")
+
+    # per-hop
+    if any(ev.get("hops", {}).get(c, {}).get(k) for c in order for k in HOP_MAIN):
+        L.append("## Per-hop latency\n")
+        L.append("From the spans of every mapped alert trace, per hop / call instance, pooled per "
+                 "condition: mean [95 % bootstrap CI], below it its parts and the number of instances. "
+                 "**A2A hop** = handoff (the `delegate -> X` span minus the receiver's task: the sender's "
+                 "PDP attenuation + A2A transport) + ingress (the receiver task's start up to its first "
+                 "child span: the PEP verify + setup) — the hop's own cost, without the work done at X. "
+                 "**MCP call** = pre (the gap before the call: the agent's PDP attenuation) + round trip "
+                 "(the call span, incl. the tool server's PEP verify). **Agent** = the agent's own task "
+                 "time without nested delegations, split into LLM and non-LLM (tools, hops, PDP). "
+                 "Δ tables are unpaired (the number of calls per alert differs between conditions).\n")
+        render_hops(L, ev, order)
+        L.append(f"### Per-hop Δ vs {base}\n")
+        render_hop_deltas(L, ev["hop_deltas"].get(base, {}), [c for c in order if c != base])
+
+    # the same comparisons against the repeat baseline (rendered after Correctness)
+    T: list[str] = []
+    for b, cb in comps.items():
+        if b == base:
+            continue
+        others = [c for c in order if c != b]
+        T.append(f"## Against {b}\n")
+        T.append(f"The same comparisons with **{b}** as the baseline.\n")
+        T.append(f"### Overhead vs {b}\n")
+        render_overhead(T, b, cb["vs"], "####")
+        T.append(f"### Decision stability vs {b}\n")
+        render_decisions(T, cb["vs"], cb["floor"])
+        if ev.get("hop_deltas", {}).get(b):
+            T.append(f"### Per-hop Δ vs {b}\n")
+            render_hop_deltas(T, ev["hop_deltas"][b], others)
 
     # correctness
     L.append("## Correctness\n")
@@ -643,6 +921,21 @@ def render(ev: dict, runs: dict[str, list[dict]], warnings: list[str]) -> str:
         L.append(f"- **{c}**: " + ", ".join(f"{k}: {v}" for k, v in ev["correctness"][c]["confusion"].items()))
     L.append("")
 
+    L.extend(T)
+
+    # extra pairs: one control added, everything else equal
+    for key, pr in (ev.get("pairs") or {}).items():
+        c, b = pr["cond"], pr["base"]
+        L.append(f"## {c} vs {b}\n")
+        L.append(f"Only the difference between {b} and {c} varies; same tables as above"
+                 + (f" (`p > floor` against the {pr['floor']} noise floor)" if pr.get("floor") else "") + ".\n")
+        L.append(f"### Overhead vs {b}\n")
+        render_overhead(L, b, {c: pr["res"]}, "####")
+        L.append(f"### Decision stability vs {b}\n")
+        render_decisions(L, {c: pr["res"]}, None)
+        L.append(f"### Per-hop Δ vs {b}\n")
+        render_hop_deltas(L, {c: pr["hop_deltas"]}, [c])
+
     # notes
     L.append("## Notes on reading this\n")
     L.append("- CIs are percentile bootstrap over alerts. Alerts in a run share the vLLM server "
@@ -675,6 +968,9 @@ def main() -> int:
     ap.add_argument("--noise-floor", default=None, metavar="LABEL",
                     help="condition that is a REPEAT of the baseline (e.g. C0b): its decision-change "
                          "rate and latency deltas are the noise floor the other conditions are tested against")
+    ap.add_argument("--pair", action="append", default=[], metavar="COND:BASE",
+                    help="an extra pairwise comparison with its own section, e.g. C2+P:C2 "
+                         "(repeatable)")
     ap.add_argument("--boot", type=int, default=10000, help="bootstrap resamples")
     ap.add_argument("--seed", type=int, default=0, help="bootstrap RNG seed (results are reproducible)")
     ap.add_argument("--out", type=pathlib.Path, default=None, help="markdown output (default: stdout)")
@@ -758,7 +1054,13 @@ def main() -> int:
         warnings.append("Injector `harness_error` (no verdict, usually a dead port-forward) for: "
                         + ", ".join(sorted(bad_inj)) + " — re-run those before reporting.")
 
-    ev = evaluate(conds, order, base, inj, Stats(a.boot, a.seed), a.noise_floor)
+    pairs = []
+    for spec in a.pair:
+        c, _, b = spec.partition(":")
+        if c not in conds or b not in conds or c == b:
+            ap.error(f"--pair {spec!r}: both sides must be conditions with runs")
+        pairs.append((c, b))
+    ev = evaluate(conds, order, base, inj, Stats(a.boot, a.seed), a.noise_floor, pairs)
     md = render(ev, conds, warnings)
     if a.out:
         a.out.write_text(md)

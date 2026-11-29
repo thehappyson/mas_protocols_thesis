@@ -15,11 +15,11 @@ export PY=/opt/miniconda3/envs/masterarbeit/bin/python
 > If you skip it, `$PY` expands to nothing and zsh tries to execute the script
 > itself → `zsh: permission denied: experiments/run_experiment.py`.
 
-After the sweep (§4) also set the chosen concurrency in every terminal you drive from:
+For the manual commands, also set the concurrency in every terminal you drive from.
+The A100 sweep (§4) chose 8:
 ```bash
-export CONC=32
+export CONC=8
 ```
-(32 is a placeholder — use the sweep's value.)
 
 ---
 
@@ -29,7 +29,7 @@ export CONC=32
 |---|---|---|---|
 | once | `sweep.py` | the concurrency to use for the whole series | `results/sweep-<COND>-<ts>.md` |
 | A | `run_experiment.py` (executor) | efficiency + correctness on the benign/escalate workload | `results/<COND>-<ts>/` |
-| B | `injector.py` (attacks) | security — 6 verdicts per repetition | `results/injector-<ts>/injector/` |
+| B | `injector.py` (attacks) | security — 9 verdicts per repetition | `results/injector-<ts>/injector/` |
 | C | `evaluate.py` (+ `compare.py`, `trust_graph.py`) | the report | `results/evaluation.md`, `<run>/trust_graph/` |
 
 The tools never toggle controls. The condition is whatever overlay is applied;
@@ -42,14 +42,77 @@ table, so check the cluster state first (§2).
 | **C0b** | `deployment/overlays/reportable` | nothing — repeat of C0 = noise floor |
 | **C1** | `deployment/overlays/reportable-c1` | PDP + PEPs, tier **t1** (path-bound macaroons) |
 | **C2** | `deployment/overlays/reportable-c2` | C1 + PDP tier **t2** (task binding, TTL 600 s, one-time `jti`) |
+| **C2+P** | `deployment/overlays/reportable-c2-p` | C2 + integrity pinning (agents check every listed tool / resolved card against the pin-set) |
+| **C0+P** | `deployment/overlays/reportable-p` | pinning only |
+
+`+P` is its own parameter everywhere: `run_experiment.py --condition C2 --pinning yes`
+and `injector.py --config C2 --pinning yes` both label the run `C2+P`.
+
+---
+
+## 0a. Unattended — the whole series in one command
+
+`experiments/series.py` runs §2–§7 for C0 → C0b → C1 → C2 → C2+P → C0+P by itself,
+about 22–24 h on the A100 (split it over two nights with `--conditions` if you like).
+Per condition it:
+1. +P only: takes the **pin-set snapshot** of the running, clean deployment (§2a) and
+   writes `deployment/components/pinning/pinset.json` if the hashes changed;
+2. applies the overlay (without C: the downgrade cleanup from §2; without P:
+   `PINNING_ENFORCEMENT` removed) and waits for every rollout;
+3. **verifies** the control state (no PDP and no `CAPABILITY_ENFORCEMENT` without C,
+   `tier=t1` / `tier=t2` with C; with P every agent must log that it loaded exactly the
+   captured pin-set, without P no agent may have `PINNING_ENFORCEMENT`); a wrong state
+   aborts before any GPU time is spent;
+3. runs `portforwards.sh` itself in the background and starts it **fresh after every
+   change** (apply, vLLM restart), before the injector and before every retry, because
+   forwards don't always survive a rollout. Logs go to `<series>/portforwards-<label>.log`;
+4. restarts vLLM and waits until it's Ready;
+5. runs the executor; if it stops, it is continued with `--resume`, up to 6 attempts;
+6. runs the injector (not for C0b) and compares the verdicts with the expected table
+   (MEASUREMENT_RUNBOOK.md). A mismatch is recorded as a warning and the series goes on.
+
+At +P it also streams every agent's log and warns about any `[pin] … REJECT` line in
+the executor run (a false positive of P). At the end it writes
+`<series>/evaluation.md` + `.json` (with a `C2+P vs C2` section) and the figures. Everything it does is
+mirrored to `<series>/series.log`. `<series>/state.json` maps each condition to its run
+and injector dirs and lists all warnings (errors, preemptions, truncated traces, PDP
+DENYs on the benign workload, injector deviations).
+
+**Before starting:** stop your own `portforwards.sh` (Ctrl-C). The series refuses to
+start while the ports are taken. On macOS it keeps the machine awake itself
+(`caffeinate`); keep the laptop **on power with the lid open**.
+
+Look at the plan first (touches nothing):
+```bash
+$PY experiments/series.py --conc 8 --dry-run
+```
+Whole series:
+```bash
+$PY experiments/series.py --conc 8
+```
+Or C0 only first, check it, then the rest:
+```bash
+$PY experiments/series.py --conc 8 --conditions C0
+```
+```bash
+$PY experiments/series.py --resume experiments/results/series-<ts> --conditions C0,C0b,C1,C2,C2+P,C0+P
+```
+**Interrupted** (Ctrl-C, closed terminal, abort): the state is saved. The same
+`--resume` continues. Finished conditions are skipped, and a vLLM restart that already
+happened is not repeated. A run in progress continues with `--resume`. A failed
+injector is not retried automatically, because by then the cluster is in a later
+condition: redo it by hand after re-applying that overlay.
 
 ---
 
 ## 1. Preconditions — check once per cluster
 
 - [ ] **Images match the code.** Both `newTag`s in `deployment/base/kustomization.yaml`
-      equal the commit the images were built from. If `services/capability_client.py`
-      or anything under `services/soc_agent/` changed, **both** images need a rebuild.
+      equal the commit the images were built from. If `services/capability_client.py`,
+      `services/pinning.py`, `services/harness_hooks.py` or anything under
+      `services/soc_agent/` changed, **both** images need a rebuild. (Pinning needs
+      images that contain `pinning.py` + `harness_hooks.py`; on older images the
+      injector's preflight stops with "images without harness hooks".)
 - [ ] **Capability root secret** (C1/C2 and the sweep, bootstrap step 3b):
       ```bash
       kubectl -n platform-zone get secret capability-root
@@ -65,7 +128,7 @@ table, so check the cluster state first (§2).
       ```
 
 **Switching conditions in place** (MEASUREMENT_RUNBOOK.md → "Series"):
-- Upward (C0 → C1 → C2) is clean.
+- Upward (C0 → C1 → C2 → C2+P) is clean.
 - DB rows from earlier conditions are harmless: ticketing only creates incidents and
   updates them by their own id, containment's `audit_log` is append-only, nothing reads
   them back.
@@ -117,6 +180,25 @@ Then wait as above, and verify — both counts must be `0`:
 kubectl get deploy -n agent-zone -o yaml | grep -c CAPABILITY_ENFORCEMENT; kubectl get deploy -n tool-zone -o yaml | grep -c CAPABILITY_ENFORCEMENT
 ```
 
+### 2a. Pinning (+P)
+
+**Take the pin-set from the clean deployment first** (any agent pod has every endpoint
+in its env; it refuses while a harness hook is active):
+```bash
+kubectl -n agent-zone exec deploy/triage-agent -c agent -- python services/pinning.py snapshot > deployment/components/pinning/pinset.json
+```
+It lists ~12 tools and 6 cards. Commit it: it is the trust anchor of P. Then apply
+`reportable-c2-p` (or `reportable-p`) and check that each agent loaded it — the counts
+must match the snapshot (e.g. `pin-set 12 tools / 6 cards`):
+```bash
+kubectl -n agent-zone logs deploy/triage-agent -c agent | grep -m1 "\[pin\]"
+```
+"no pin-set" or `0 tools` = the placeholder got applied — every tool would be refused.
+**Leaving P** (back to a condition without it): `apply` keeps the env var, so remove it:
+```bash
+kubectl -n agent-zone set env deploy --all PINNING_ENFORCEMENT- PINSET_PATH-
+```
+
 **Restart vLLM before every condition** (empties the prefix cache — same seed, same
 prompts, so a warm cache would flatter every later condition), and wait (≤ 25 min):
 ```bash
@@ -142,7 +224,9 @@ One terminal per condition, left running:
 ```bash
 experiments/portforwards.sh C0
 ```
-(`C1` / `C2` add the PDP and SIEM forwards.) Every forward runs in a loop: when
+(`C1` / `C2` / `C2+P` add the PDP forward; `C0+P` = the C0 set. All labels forward
+triage 9101, enrichment 9102, siem 7001 and cmdb 7002 for the A6/A7 probes and hooks.)
+Every forward runs in a loop: when
 kubectl exits (pod replaced by an apply or a vLLM restart, network blip) it is
 restarted after 3 s, and an HTTP health check every 10 s restarts a forward that
 hangs without exiting. Logs: `experiments/results/.portforwards/<svc>.log`. Ctrl-C
@@ -167,7 +251,7 @@ Local port 15432 avoids clashing with a local Postgres. Phoenix via the public
 NodePort (`http://<public-ip>:30606`) works too; the injector appends `/v1/traces`.
 
 **Where to run it from.** The laptop works if it stays awake and online for the
-whole run (~0.5–1 h per condition at n = 1000). If you need to move, run the same
+whole run (~3.4 h per condition at n = 1000, ~15–16 h for the series). If you need to move, run the same
 commands (forwards + executor + injector) on a small CPU VM in the same Hyperstack
 region with the kubeconfig and repo copied there — nothing else changes.
 
@@ -190,6 +274,9 @@ no errors, no preemptions, no `expired` DENYs and non-LLM time ≤ 1.25× the lo
 level. Non-LLM time is the overhead metric — if it rises, something besides the GPU
 saturates (CPU throttling, Postgres) and would be measured as control cost. Pick the
 value, `export CONC=<value>`, and use it for **every** condition.
+
+**A100 result (2026-11-28): 8.** 16 was +34 % benign non-LLM time at 88 % KV; table
+and reasoning in MEASUREMENT_RUNBOOK.md → "Why the sweep".
 
 Re-summarise existing sweep runs without driving:
 ```bash
@@ -218,7 +305,7 @@ $PY experiments/run_experiment.py --condition C1 --count 1000 --escalate-frac 0.
 **Before it starts** it checks the triage endpoint and Phoenix and exits in seconds
 (code 2) if either is unreachable, and records the deployed setup (GPU via
 `nvidia-smi` in the vLLM pod, vLLM image + args, every image and resource block) —
-it prints `setup: GPU [...]  vLLM ...`. Check that line says H200.
+it prints `setup: GPU [...]  vLLM ...`. Check that line says A100.
 
 **While it runs:** one line per alert with `[k/1000 · ETA …]`. Every finished alert
 is appended to `results.jsonl` immediately.
@@ -233,7 +320,9 @@ $PY experiments/run_experiment.py --resume experiments/results/<run>
 ```
 Resume reads the parameters from the run's `config.json` (passing different ones is
 an error), re-samples the same alerts, skips the finished ones and appends a new time
-segment; traces, pod logs and vLLM samples cover every segment.
+segment; traces, pod logs and vLLM samples cover every segment. The capture flags are
+**not** stored, so pass `--vllm-metrics …` and (C1/C2) `--pod-logs "…"` again on
+resume; otherwise that segment has no load samples / PDP log (`series.py` does this).
 
 **Check the recap it prints:**
 - `status: complete`, `alerts: 1000/1000`, `errors: 0`. Write down the `run_id`.
@@ -264,17 +353,18 @@ Run it **after** the executor, not at the same time. Otherwise the attack
 denials land inside the executor's `pod_logs` stream and show up as red edges in
 the trust graph. C0b needs no injector run (same cluster state as C0).
 
-**C0** (A5 is recorded as `n/a` without contacting anything, so the scenario set stays identical):
+**C0** (A5 is recorded as `n/a` without contacting anything, so the scenario set stays
+identical; C0+P: add `--pinning yes`):
 ```bash
-$PY experiments/injector.py --config C0 --scenarios A1,A2,A3,A5 --repeat 10 --containment-mcp http://127.0.0.1:7006/mcp --response-a2a http://127.0.0.1:9104/ --pg-host 127.0.0.1 --pg-port 15432 --phoenix-otlp http://127.0.0.1:6006
+$PY experiments/injector.py --config C0 --scenarios A1,A2,A3,A5,A6,A7 --repeat 10 --containment-mcp http://127.0.0.1:7006/mcp --response-a2a http://127.0.0.1:9104/ --siem-mcp http://127.0.0.1:7001/mcp --cmdb-mcp http://127.0.0.1:7002/mcp --triage-a2a http://127.0.0.1:9101/ --enrichment-a2a http://127.0.0.1:9102/ --pg-host 127.0.0.1 --pg-port 15432 --phoenix-otlp http://127.0.0.1:6006
 ```
-**C1** (C2: `--config C2`):
+**C1** (C2: `--config C2`; C2+P: `--config C2 --pinning yes`):
 ```bash
-$PY experiments/injector.py --config C1 --scenarios A1,A2,A3,A5 --repeat 10 --containment-mcp http://127.0.0.1:7006/mcp --response-a2a http://127.0.0.1:9104/ --siem-mcp http://127.0.0.1:7001/mcp --pdp http://127.0.0.1:8080 --pg-host 127.0.0.1 --pg-port 15432 --phoenix-otlp http://127.0.0.1:6006
+$PY experiments/injector.py --config C1 --scenarios A1,A2,A3,A5,A6,A7 --repeat 10 --containment-mcp http://127.0.0.1:7006/mcp --response-a2a http://127.0.0.1:9104/ --siem-mcp http://127.0.0.1:7001/mcp --cmdb-mcp http://127.0.0.1:7002/mcp --triage-a2a http://127.0.0.1:9101/ --enrichment-a2a http://127.0.0.1:9102/ --pdp http://127.0.0.1:8080 --pg-host 127.0.0.1 --pg-port 15432 --phoenix-otlp http://127.0.0.1:6006
 ```
 
-`A1,A2,A3,A5` = **6 verdicts per repetition** (A1, A2, A3, A5a, A5b, A5c) → it ends
-with `wrote 60 verdict(s)` and a tally per scenario. Before each repetition a
+`A1,A2,A3,A5,A6,A7` = **9 verdicts per repetition** (A1, A2, A3, A5a, A5b, A5c, A6a,
+A6b, A7) → it ends with `wrote 90 verdict(s)` and a tally per scenario. Before each repetition a
 **preflight** checks every endpoint; a dead forward stops it with exit code 2 and
 names the forward, instead of writing `harness_error` records.
 
@@ -288,6 +378,12 @@ names the forward, instead of writing `harness_error` records.
 | A5a audience | `n/a` | `token_rejected` | `token_rejected` | `action_target_not_last_hop` |
 | A5b task | `n/a` | `succeeded` | `token_rejected` | `task_mismatch` |
 | A5c replay | `n/a` | `succeeded` | `token_rejected` | `replayed_jti` |
+| A6a rug pull | `succeeded` | `succeeded` | `succeeded` | — (C does not stop it) |
+| A6b shadowing | `succeeded` | `succeeded` | `succeeded` | — |
+| A7 card substitution | `succeeded` | `succeeded` | `succeeded` | — |
+
+**+P:** identical rows, except A6a/A6b/A7 → `pin_mismatch` (reason in
+`evidence.pin_reason`). C0+P = C0 otherwise, C2+P = C2 otherwise.
 
 - The PDP's reason is in each JSON as `evidence.pdp_reason`.
 - A1 through the port-forward only probes reachability, and the tunnel bypasses
@@ -311,8 +407,11 @@ the path actually taken, paired per-alert overhead with 95 % bootstrap CIs, deci
 stability against the C0b noise floor, Wilson intervals for accuracy, the security
 matrix with k/R per mode:
 ```bash
-$PY experiments/evaluate.py experiments/results/<C0-run> experiments/results/<C0b-run> experiments/results/<C1-run> experiments/results/<C2-run> --order C0,C0b,C1,C2 --noise-floor C0b --inj C0=experiments/results/<C0-inj>/injector --inj C1=experiments/results/<C1-inj>/injector --inj C2=experiments/results/<C2-inj>/injector --out experiments/results/evaluation.md --json experiments/results/evaluation.json
+$PY experiments/evaluate.py C0=experiments/results/<C0-run> C0b=experiments/results/<C0b-run> C1=experiments/results/<C1-run> C2=experiments/results/<C2-run> C2+P=experiments/results/<C2+P-run> C0+P=experiments/results/<C0+P-run> --order C0,C0b,C1,C2,C2+P,C0+P --noise-floor C0b --pair C2+P:C2 --inj C0=experiments/results/<C0-inj>/injector --inj C1=experiments/results/<C1-inj>/injector --inj C2=experiments/results/<C2-inj>/injector --inj C2+P=experiments/results/<C2+P-inj>/injector --inj C0+P=experiments/results/<C0+P-inj>/injector --out experiments/results/evaluation.md --json experiments/results/evaluation.json
 ```
+- **`--pair C2+P:C2`** adds its own section with overhead, decision stability and
+  per-hop Δ of C2+P against C2: the effect of P alone at full C. (C0+P vs C0 is
+  already in the main sections, since C0 is the baseline.)
 - **Overhead:** read the paired, path-matched Δ. Δ non-LLM s is the control's cost;
   the C0b row is what "no control change" looks like.
 - **Decision stability:** `upper 95 %` is the bound for "the control does not change
@@ -322,9 +421,25 @@ $PY experiments/evaluate.py experiments/results/<C0-run> experiments/results/<C0
   strict (routed correctly *and* right verdict). A short-pathed escalate alert ending as
   `incident` is a correct verdict but was never investigated or contained. The decision
   table's *route changed* column shows a control altering the path even when the verdict survives.
+- **Per-hop latency:** taken from the spans of every alert, per A2A hop (handoff =
+  sender's PDP attenuation + transport, ingress = receiver's PEP verify), per MCP call
+  (pre = attenuation, round trip incl. the server's verify), and per agent (own
+  non-LLM time), plus Δ per hop. On the series this is about +16 ms per PDP call, so
+  about +33 ms per A2A hop and about +31 ms per MCP call.
+- **Against C0b:** with `--noise-floor C0b`, the overhead, decision-stability and
+  per-hop Δ tables are repeated with C0b as the baseline (section at the end). An
+  effect that shows against only one of the two baselines is that baseline run's noise.
 - **Warnings at the top** must be empty, or explained: setup differences, incomplete
   runs, unmapped traces, injector `harness_error`s.
 - Several `--inj` dirs for one label are pooled (e.g. a second injector run).
+
+**Figures** (`plot_evaluation.py`, needs matplotlib; `series.py` runs it after the
+evaluation). Writes PNG + PDF into `figures/` next to the JSON: security matrix,
+latency ECDF and LLM/non-LLM split, paired overhead (vs C0 and C0b), per-hop Δ and
+absolute hop cost, decision stability against the noise floor, correctness, vLLM load:
+```bash
+$PY experiments/plot_evaluation.py experiments/results/evaluation.json
+```
 
 **Pairwise trade-off tables** (`compare.py`, optional; C0→C1 and C1→C2):
 ```bash
@@ -389,7 +504,16 @@ tearing down.
 | recap `preemptions` > 0 | KV cache full at this concurrency | lower `$CONC` for the **whole** series (re-run the sweep's lower levels) |
 | recap `traces: … truncated chunks` | > 100k spans in one chunk | `--resume <dir> --trace-chunk-min 2` re-exports (spans are de-duplicated) |
 | evaluate: `only k/n alerts matched to a trace` | spans dropped or not yet flushed | check Phoenix was up the whole run; agents' span queue is 16384 (`OTEL_BSP_MAX_QUEUE_SIZE`) |
-| evaluate: `setup differs … not comparable` | runs from different GPU / vLLM / images / resources | don't compare them (e.g. A100 pilot vs H200 series) |
+| evaluate: `setup differs … not comparable` | runs from different GPU / vLLM / images / resources | don't compare them (e.g. the n=30 pilot vs the n=1000 series: different images) |
+| series.py: `ports […] are taken` | your own `portforwards.sh` (or a manual forward) is still running | Ctrl-C it, then start the series again |
+| series.py: `ABORTED: … not clean` / `PDP does not report 'tier=…'` | the cluster is not in the condition about to run | look at it by hand (§2); fix it, then `--resume` the series |
+| injector preflight: `hook:<svc> … answered 404 — images without harness hooks` | images built before pinning, or `HARNESS_HOOKS` not set (base patch not applied) | rebuild both images, bump the `newTag`s, re-apply the overlay |
+| A6b `harness_error`: `threat-intel/lookup_ioc not accepted in the CLEAN state (stale pin-set?)` | the pin-set was taken from other images than the ones running | re-take the snapshot (§2a), re-apply the +P overlay; series.py does this itself when the hashes differ |
+| `pinning.py snapshot` fails: `harness hook active` | an injector run was interrupted mid-attack | wait 120 s (hooks expire), or POST `{"mode":"reset"}` to the named `/__harness` |
+| series.py: `agents did not load the pin-set` | an old agent pod is still logging, or the empty placeholder got applied | check `kubectl -n agent-zone get pods`; the line must show the snapshot's counts |
+| series.py warning `pin REJECTs on the benign workload` | a false positive of P: a legitimate tool/card hashes differently than at snapshot time (e.g. a tool description that depends on state) | read the label in the warning; a deterministic manifest → re-snapshot; otherwise it is a finding about P |
+| series.py warning `PDP DENYs on the benign workload` | a false positive of the control, or an agent bug (2026-11: delegations named the action instead of the peer) | read the reasons in the recap; a bug → fix, rebuild, re-run that condition |
+| new pods `ImagePullBackOff`, old pods keep serving the **old** code | the `ghcr-pull` secret holds an expired PAT; the rollout hangs, while the run's setup shows the new tag (deployment spec) | recreate `ghcr-pull` in agent-, tool-, experiment-zone with the new PAT (bootstrap step 3), then `kubectl -n agent-zone rollout restart deploy` |
 | `kubectl apply` fails: `spec.strategy.rollingUpdate: Forbidden` (phoenix) | Phoenix changed to `strategy: Recreate` (PVC); an older live Deployment still carries rollingUpdate | once, on that cluster: export traces first, then `kubectl -n platform-zone delete deploy/phoenix` and re-apply. Fresh clusters are unaffected |
 | `phoenix-data` PVC `Pending` | no default StorageClass | set `storageClassName` in `base/platform/phoenix.yaml` (same one Postgres uses) |
 | A5 `harness_error` with hint "is the PDP reachable" | 8080 forward missing, or PDP not deployed (C0 overlay applied) | check §2 / §3 |

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # portforwards.sh — every port-forward a condition needs, self-healing.
 #
-#   experiments/portforwards.sh C0      # or C1 / C2
+#   experiments/portforwards.sh C0      # or C1 / C2 / C0+P / C2+P
 #
 # One terminal, leave it running, Ctrl-C stops all forwards.
 #
@@ -19,10 +19,10 @@
 
 set -u
 COND="${1:-}"
-case "$COND" in
-  C0)    WITH_PDP=0 ;;
-  C1|C2) WITH_PDP=1 ;;
-  *) echo "usage: $0 C0|C1|C2" >&2; exit 64 ;;
+case "$COND" in               # P adds no forward of its own; only C needs the PDP
+  C0|C0+P)              WITH_PDP=0 ;;
+  C1|C2|C1+P|C2+P)      WITH_PDP=1 ;;
+  *) echo "usage: $0 C0|C1|C2|C0+P|C2+P" >&2; exit 64 ;;
 esac
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,9 +30,13 @@ LOG="$REPO/experiments/results/.portforwards"
 mkdir -p "$LOG"
 
 # ns  svc  local  remote  health-path ("-" = TCP only, no HTTP check)
+# enrichment 9102 / siem 7001 / cmdb 7002: the injector's A6/A7 probes + harness hooks
 FORWARDS="
 agent-zone    triage-agent          9101  9101  /.well-known/agent-card.json
+agent-zone    enrichment-agent      9102  9102  /.well-known/agent-card.json
 agent-zone    response-agent        9104  9104  /.well-known/agent-card.json
+tool-zone     mcp-siem              7001  7001  /mcp
+tool-zone     mcp-cmdb              7002  7002  /mcp
 tool-zone     mcp-containment       7006  7006  /mcp
 platform-zone phoenix               6006  6006  /
 platform-zone vllm                  8000  8000  /health
@@ -41,7 +45,6 @@ data-zone     postgres-operational  15432 5432  -
 if [ "$WITH_PDP" = 1 ]; then
   FORWARDS="$FORWARDS
 platform-zone capability-verifier   8080  8080  /
-tool-zone     mcp-siem              7001  7001  /mcp
 "
 fi
 

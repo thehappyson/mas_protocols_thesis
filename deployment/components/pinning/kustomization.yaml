@@ -1,0 +1,58 @@
+# =============================================================================
+# pinning (control P, integrity pinning) — OPTIONAL Kustomize Component. OFF BY DEFAULT.
+#
+# The whole pinning treatment in one include. It is ORTHOGONAL to the capability
+# tokens (C): layer it onto any overlay —
+#   C0+P:  overlays/reportable-p      (reportable    + this)
+#   C2+P:  overlays/reportable-c2-p   (reportable-c2 + this)
+#   (C1+P would be reportable-c1 + this; not part of the series.)
+#
+#   1. the trust anchor — pinset.json as a ConfigMap in agent-zone (RBAC-protected;
+#      nothing in the cluster writes it). Kustomize's name hash is KEPT on purpose:
+#      a new pin-set gets a new name, so every agent rolls out and loads it.
+#   2. the switch — PINNING_ENFORCEMENT=true + the pin-set mounted at /pins on every
+#      agent (container `agent`). Agents hash each MCP tool they list and each peer
+#      card they resolve; anything not in the set is refused (services/pinning.py).
+#      Tool servers need nothing: P is checked by the consumer.
+#
+# pinset.json IS GENERATED, not hand-written: a snapshot of the CLEAN deployment
+# (every tool manifest + every agent card, hashed exactly as the agents hash them):
+#   kubectl -n agent-zone exec deploy/triage-agent -c agent -- \
+#     python services/pinning.py snapshot > deployment/components/pinning/pinset.json
+# experiments/series.py takes it itself before a +P condition (and only rewrites the
+# file when the hashes changed, e.g. after an image rebuild). The committed
+# placeholder is EMPTY — applied as-is, every agent would refuse every tool.
+#
+# APPLY (load restrictor relaxed, like the other overlays):
+#   kubectl kustomize --load-restrictor LoadRestrictionsNone \
+#     deployment/overlays/reportable-c2-p | kubectl apply -f -
+# =============================================================================
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+configMapGenerator:
+  - name: pinset
+    namespace: agent-zone
+    files:
+      - pinset.json
+
+patches:
+  - target: {kind: Deployment, namespace: agent-zone}
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: _ignored_          # the target selector picks the objects
+      spec:
+        template:
+          spec:
+            containers:
+              - name: agent
+                env:
+                  - {name: PINNING_ENFORCEMENT, value: "true"}
+                  - {name: PINSET_PATH, value: /pins/pinset.json}
+                volumeMounts:
+                  - {name: pinset, mountPath: /pins, readOnly: true}
+            volumes:
+              - name: pinset
+                configMap: {name: pinset}

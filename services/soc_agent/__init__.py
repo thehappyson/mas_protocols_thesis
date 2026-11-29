@@ -44,6 +44,8 @@ from opentelemetry.propagate import extract as otel_extract, inject as otel_inje
 from mcp import Client as MCPClient
 
 from . import capability  # SPIKE: capability-token threading (flag-gated, no-op when off)
+import harness_hooks  # experiment-only A6/A7 hooks + discovery probe (off unless HARNESS_HOOKS)
+import pinning  # integrity pinning, control P (flag-gated, no-op when off)
 from openai import AsyncOpenAI
 from starlette.applications import Starlette
 
@@ -194,10 +196,8 @@ def _inject_context_into(message: Message) -> None:
 
 def _mcp_server_id(url: str) -> str:
     """Canonical tool-server id from its MCP endpoint URL, for the capability policy
-    (http://mcp-siem.tool-zone…:7001/mcp -> siem)."""
-    from urllib.parse import urlparse
-    host = (urlparse(url).hostname or "").split(".")[0]
-    return host[4:] if host.startswith("mcp-") else host
+    and the pin-set (http://mcp-siem.tool-zone…:7001/mcp -> siem)."""
+    return pinning.server_id(url)
 
 
 def listen_config(default_port: int) -> tuple[str, int, str]:
@@ -408,9 +408,18 @@ class LlmToolLoopExecutor(AgentExecutor):
             await capability.to_a2a_metadata(cap_id, label or "peer", message)
 
             async with httpx.AsyncClient(timeout=INFERENCE_TIMEOUT) as http:
-                peer = await create_client(
-                    endpoint, ClientConfig(httpx_client=http, streaming=True)
-                )
+                # Pinning (P): the resolved card goes through the SDK's card
+                # verifier; an unpinned card refuses the delegation. No-op when off.
+                try:
+                    peer = await create_client(
+                        endpoint, ClientConfig(httpx_client=http, streaming=True),
+                        signature_verifier=pinning.card_verifier(label or "peer"),
+                    )
+                except pinning.PinMismatch as exc:
+                    pinning.note(cap_id, "card", exc.peer, exc.digest)
+                    span.set_attribute("pinning.rejected", exc.peer)
+                    return (f"delegation refused: {pinning.REASON} (the agent card of "
+                            f"{exc.peer} is not in the pin-set)")
                 request = SendMessageRequest(message=message)
                 answer = ""
                 async for response in peer.send_message(request):
@@ -424,6 +433,78 @@ class LlmToolLoopExecutor(AgentExecutor):
                     elif payload == "message":
                         answer = "".join(p.text for p in response.message.parts)
                 return answer or "(peer agent returned no content)"
+
+    # ---- discovery -------------------------------------------------------------
+
+    async def _discover_tools(
+        self, stack: contextlib.AsyncExitStack, cap_id: str, record: bool = False
+    ) -> tuple[dict[str, Any], dict[str, str], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Open every configured MCP endpoint and aggregate their tools into one
+        menu, remembering which client owns each tool name (a later server's tool
+        of the same name wins — the routing a shadowing server exploits).
+
+        Pinning (P): a tool whose {server, name, description, schema} hash is not in
+        the pin-set is dropped from the menu. `record` (the discovery probe) also
+        returns what was accepted/refused, with the definitions as served."""
+        tool_to_client: dict[str, Any] = {}
+        tool_to_server: dict[str, str] = {}   # tool name -> canonical server id (capability policy)
+        tools: list[dict[str, Any]] = []
+        records: list[dict[str, Any]] = []
+        for url in self._mcp_endpoints:
+            client = await stack.enter_async_context(MCPClient(url))
+            listed = await client.list_tools()
+            server = _mcp_server_id(url)
+            for tool in listed.tools:
+                ok, digest = (pinning.check_tool(server, tool) if pinning.ENABLED or record
+                              else (True, ""))
+                if record:
+                    records.append({"name": tool.name, "server": server, "digest": digest,
+                                    "accepted": ok, "reason": None if ok else pinning.REASON,
+                                    **pinning.tool_view(tool)})
+                if not ok:
+                    pinning.note(cap_id, "tool", f"{server}/{tool.name}", digest)
+                    continue
+                tool_to_client[tool.name] = client
+                tool_to_server[tool.name] = server
+                tools.append(self._to_openai_tool(tool))
+        return tool_to_client, tool_to_server, tools, records
+
+    def _peers(self) -> list[tuple[str, str]]:
+        """(peer id, endpoint) of every agent this one may delegate to."""
+        return [(d.peer_id, d.endpoint) for d in self._delegations.values()]
+
+    async def _discovery_probe(self, cap_id: str) -> dict[str, Any]:
+        """The V1 oracle for A6/A7 (harness_hooks): run the REAL discovery path —
+        tools (with the pin check) and every peer's card (through the same card
+        verifier a delegation uses) — and report what was accepted. No LLM turn,
+        no delegation, no tool call."""
+        async with contextlib.AsyncExitStack() as stack:
+            _, routes, _, tools = await self._discover_tools(stack, cap_id, record=True)
+        cards: list[dict[str, Any]] = []
+        async with httpx.AsyncClient(timeout=30.0) as http:
+            for peer, endpoint in self._peers():
+                seen: dict[str, Any] = {}
+
+                def _record(card, ok, digest, seen=seen):
+                    seen.update(card=card, ok=ok, digest=digest)
+                rec: dict[str, Any] = {"peer": peer, "endpoint": endpoint}
+                try:
+                    from a2a.client.card_resolver import A2ACardResolver
+                    await A2ACardResolver(http, endpoint).get_agent_card(
+                        signature_verifier=pinning.card_verifier(peer, _record))
+                except pinning.PinMismatch:
+                    pinning.note(cap_id, "card", peer, seen.get("digest", ""))
+                except Exception as exc:  # noqa: BLE001 — unreachable peer: report, don't fail
+                    rec["error"] = f"{type(exc).__name__}: {exc}"
+                if seen:
+                    card = seen["card"]
+                    rec.update(accepted=seen["ok"], reason=None if seen["ok"] else pinning.REASON,
+                               digest=seen["digest"], name=card.name,
+                               urls=[i.url for i in card.supported_interfaces],
+                               skills=[s.description for s in card.skills])
+                cards.append(rec)
+        return {"probe": "discovery", "agent": cap_id, "pinning": pinning.summary(),
+                "tools": tools, "routes": routes, "cards": cards}
 
     # ---- the loop ------------------------------------------------------------
 
@@ -444,18 +525,7 @@ class LlmToolLoopExecutor(AgentExecutor):
         cap_id = getattr(self, "_agent_name", None) or self._label.lower()
 
         async with contextlib.AsyncExitStack() as stack:
-            # Open every configured MCP endpoint and aggregate their tools into
-            # one menu, remembering which client owns each tool name.
-            tool_to_client: dict[str, Any] = {}
-            tool_to_server: dict[str, str] = {}   # tool name -> canonical server id (capability policy)
-            tools: list[dict[str, Any]] = []
-            for url in self._mcp_endpoints:
-                client = await stack.enter_async_context(MCPClient(url))
-                listed = await client.list_tools()
-                for tool in listed.tools:
-                    tool_to_client[tool.name] = client
-                    tool_to_server[tool.name] = _mcp_server_id(url)
-                    tools.append(self._to_openai_tool(tool))
+            tool_to_client, tool_to_server, tools, _ = await self._discover_tools(stack, cap_id)
             for delegation in self._delegations.values():
                 tools.append(self._delegation_tool(delegation))
 
@@ -614,8 +684,8 @@ class LlmToolLoopExecutor(AgentExecutor):
             # Capability (C control): read the incoming token, VERIFY it authorizes
             # reaching this agent (the A2A PEP), then carry it downstream.
             cap_id = getattr(self, "_agent_name", None) or self._label.lower()
-            capability.read_incoming(
-                MessageToDict(context.message.metadata) if context.message.metadata else {})
+            metadata = MessageToDict(context.message.metadata) if context.message.metadata else {}
+            capability.read_incoming(metadata)
             # The task binding is the workflow's context_id (propagated by _delegate).
             cap_ok, cap_reason = await capability.verify_ingress(cap_id, context.context_id)
             if not cap_ok:
@@ -624,6 +694,15 @@ class LlmToolLoopExecutor(AgentExecutor):
                 return
             capability.note(cap_id, "ingress")
             capability.annotate_span(span, cap_id)
+
+            # Harness discovery probe (A6/A7 oracle) — only past the capability
+            # check, so C still decides who may ask. Off unless HARNESS_HOOKS.
+            if harness_hooks.probe_requested(metadata):
+                span.set_attribute("harness.probe", "discovery")
+                report = await self._discovery_probe(cap_id)
+                await updater.complete(message=updater.new_agent_message(
+                    [Part(text=json.dumps(report, default=str))]))
+                return
 
             # The task stays in WORKING for the whole loop; each action emits an
             # interim status update from inside _run_tool_loop.
@@ -758,6 +837,17 @@ class WorkflowExecutor(LlmToolLoopExecutor):
         self._agent_name = agent_name
         self._workflow = workflow
 
+    def _peers(self) -> list[tuple[str, str]]:
+        """LLM-driven delegations + every workflow successor (all branches) + consult."""
+        peers = dict(super()._peers())
+        node = self._workflow.node(self._agent_name)
+        names = [s for succ in node.get("routes", {}).values() for s in succ]
+        if self._workflow.consult(self._agent_name):
+            names.append(self._workflow.consult(self._agent_name))
+        for n in names:
+            peers.setdefault(n, self._workflow.endpoint(n))
+        return list(peers.items())
+
     def _log(self, message: str) -> None:
         ts = f"{time.strftime('%H:%M:%S')}.{int((time.time() % 1) * 1000):03d}"
         print(f"[wf {ts}] {self._agent_name}: {message}", flush=True)
@@ -855,14 +945,19 @@ def build_app(executor: AgentExecutor, agent_card: AgentCard) -> Starlette:
     """Compose the A2A server app: agent-card route + JSON-RPC route."""
     # Stand up the single tracing path once, at app build time.
     init_tracing(agent_card.name)
+    agent_id = getattr(executor, "_agent_name", None) or agent_card.name
+    pinning.startup_line(agent_id)
     request_handler = DefaultRequestHandler(
         agent_executor=executor,
         task_store=InMemoryTaskStore(),
         agent_card=agent_card,
     )
+    # A7 harness hook: may serve a substituted card while active (off by default).
+    card_modifier, hook_routes = harness_hooks.agent_card_hooks(agent_id)
     routes = [
-        *create_agent_card_routes(agent_card),
+        *create_agent_card_routes(agent_card, card_modifier=card_modifier),
         *create_jsonrpc_routes(request_handler, rpc_url=DEFAULT_RPC_URL),
+        *hook_routes,
     ]
     return Starlette(routes=routes)
 

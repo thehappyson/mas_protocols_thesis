@@ -62,7 +62,7 @@ labels:
 images:
   - name: soc-agent
     newName: ghcr.io/thehappyson/soc-agent
-    newTag: a5f4333205da
+    newTag: 5e1f318c4a7f
   - name: soc-tool
     newName: ghcr.io/thehappyson/soc-tool
     newTag: a5f4333205da
@@ -94,6 +94,36 @@ patches:
           spec:
             imagePullSecrets:
               - name: ghcr-pull
+  # Experiment-only harness hooks (services/harness_hooks.py) ON in EVERY condition,
+  # so all conditions run identical code: the V1 injector uses them to simulate a
+  # compromised tool server / agent card for A6/A7 and to ask for a discovery probe.
+  # Idle hooks cost nothing; never enable this outside the testbed.
+  - target: {kind: Deployment, namespace: agent-zone}
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: _ignored_
+      spec:
+        template:
+          spec:
+            containers:
+              - name: agent
+                env:
+                  - {name: HARNESS_HOOKS, value: "true"}
+  - target: {kind: Deployment, namespace: tool-zone}
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: _ignored_
+      spec:
+        template:
+          spec:
+            containers:
+              - name: server
+                env:
+                  - {name: HARNESS_HOOKS, value: "true"}
 
 resources:
   - namespaces.yaml

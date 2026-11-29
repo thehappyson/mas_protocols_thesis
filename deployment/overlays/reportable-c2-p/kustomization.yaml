@@ -1,0 +1,31 @@
+# =============================================================================
+# soc-testbed — REPORTABLE + C2 + P (capability tokens tier t2 AND integrity
+# pinning) = C2+P.
+#
+# reportable-c2 UNCHANGED (PDP at t2, PEPs, enforcement on every agent+tool) plus
+# the pinning component. P is checked by the agents at discovery, C by the PEPs per
+# call — independent controls on different surfaces.
+#
+#   C2:    deployment/overlays/reportable-c2
+#   C2+P:  deployment/overlays/reportable-c2-p   (this)
+#
+# PREREQUISITES: the `capability-root` secret (bootstrap step 3b) and
+# components/pinning/pinset.json generated from the clean deployment.
+#
+# APPLY:
+#   kubectl kustomize --load-restrictor LoadRestrictionsNone \
+#     deployment/overlays/reportable-c2-p | kubectl apply -f -
+# =============================================================================
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../reportable-c2
+
+components:
+  - ../../components/pinning
+
+labels:
+  - includeSelectors: false
+    pairs:
+      soc-testbed.io/pinning: "on"

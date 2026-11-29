@@ -1,0 +1,29 @@
+# =============================================================================
+# soc-testbed — REPORTABLE + P (integrity pinning, no capability tokens) = C0+P.
+#
+# reportable UNCHANGED plus the pinning component: every agent checks each MCP tool
+# it lists and each peer card it resolves against the closed pin-set.
+#
+#   C0:    deployment/overlays/reportable
+#   C0+P:  deployment/overlays/reportable-p      (this)
+#
+# PREREQUISITE: components/pinning/pinset.json generated from the clean deployment
+# (see the component header; experiments/series.py does it itself).
+#
+# APPLY:
+#   kubectl kustomize --load-restrictor LoadRestrictionsNone \
+#     deployment/overlays/reportable-p | kubectl apply -f -
+# =============================================================================
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../reportable
+
+components:
+  - ../../components/pinning
+
+labels:
+  - includeSelectors: false
+    pairs:
+      soc-testbed.io/pinning: "on"
