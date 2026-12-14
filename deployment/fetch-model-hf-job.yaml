@@ -1,0 +1,75 @@
+# One-off: put Qwen/Qwen3.8-27B onto the GPU NODE straight from Hugging Face — the
+# fallback when the Hyperstack S3 bucket is unavailable (CA1 outage, 2026-11-29).
+#
+# It fills the same node-local copy the vLLM `fetch-weights` init container uses
+# (/ephemeral/models/Qwen3.8-27B + a `.complete` marker). Once the marker exists, vLLM
+# never touches S3 again on this node. The bucket itself stays as it is.
+#
+# Pinned to the node the vLLM pod runs on (pod affinity), because the copy is a
+# hostPath. The vLLM pod only has to EXIST there (crash-looping is fine).
+# The exact Hugging Face revision is written to .source.json (provenance: if the repo
+# changed since the bucket was seeded, every condition of the new series still uses
+# this one copy).
+#
+# Run:
+#   kubectl apply -f deployment/fetch-model-hf-job.yaml
+#   kubectl -n platform-zone logs -f job/fetch-model-hf
+# When it prints "model on the node — done":
+#   kubectl -n platform-zone delete -f deployment/fetch-model-hf-job.yaml
+# then restart vLLM / resume the series.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: fetch-model-hf
+  namespace: platform-zone
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      affinity:
+        podAffinity:                     # same node as vLLM (the hostPath lives there)
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {app.kubernetes.io/name: vllm}}
+              topologyKey: kubernetes.io/hostname
+      tolerations: [{operator: Exists}]  # the GPU node may be tainted
+      containers:
+        - name: fetch
+          image: python:3.12-slim
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              D=/models/Qwen3.8-27B
+              if [ -f "$D/.complete" ]; then echo "already on the node: $D"; exit 0; fi
+              mkdir -p /models/.hf /models/.tmp "$D"
+              df -h /models
+              pip install --no-cache-dir "huggingface_hub[hf_transfer]"
+              python - <<'PY'
+              import json
+              from huggingface_hub import HfApi, snapshot_download
+              repo, d = "Qwen/Qwen3.8-27B", "/models/Qwen3.8-27B"
+              sha = HfApi().model_info(repo).sha
+              print("downloading", repo, "revision", sha, flush=True)
+              snapshot_download(repo, revision=sha, local_dir=d)
+              json.dump({"source": "huggingface", "repo": repo, "revision": sha},
+                        open(d + "/.source.json", "w"))
+              PY
+              du -sh "$D"
+              test -f "$D/config.json" || { echo "ERROR: no config.json" >&2; exit 1; }
+              ls "$D"/*.safetensors >/dev/null || { echo "ERROR: no safetensors" >&2; exit 1; }
+              touch "$D/.complete"
+              echo "model on the node — done"
+          env:
+            # Everything big stays on the node's big disk, never on the small root disk.
+            - {name: HF_HOME, value: /models/.hf}
+            - {name: HF_HUB_ENABLE_HF_TRANSFER, value: "1"}
+            - {name: TMPDIR, value: /models/.tmp}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+          resources:
+            requests: {cpu: "2", memory: 4Gi}
+            limits: {cpu: "4", memory: 8Gi}
+      volumes:
+        - name: models
+          hostPath: {path: /ephemeral/models, type: DirectoryOrCreate}

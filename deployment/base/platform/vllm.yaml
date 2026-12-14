@@ -7,12 +7,15 @@
 # run_experiment.py records it.
 # Replaces the host-Ollama dev endpoint; agents point at it via INFERENCE_ENDPOINT.
 #
-# MODEL STORAGE — streamed from Hyperstack S3 object storage (CANADA-1) via
-# vLLM's Run:ai Model Streamer, so weights survive cluster deletion (the cluster
-# itself is torn down when idle) and load fast intra-region. Seed the bucket once
-# with deployment/seed-model-job.yaml. NOTE: the ~54 GB is still transferred from
-# the bucket on each fresh cluster (Hyperstack has no supported volume-reattach) —
-# it's just fast in-region instead of over the WAN.
+# MODEL STORAGE — the bucket is the durable copy (Hyperstack S3, CANADA-1; seed it once
+# with deployment/seed-model-job.yaml): weights survive cluster deletion. The NODE keeps
+# a local copy: the `fetch-weights` init container syncs the bucket ONCE into
+# /ephemeral/models on the GPU node (the 750 GB disk, bootstrap step 2) and marks it
+# complete; every later pod start (each condition's vLLM restart) loads from local disk
+# and never touches S3. Before, every start streamed ~54 GB from the bucket (Run:ai
+# streamer) — a Hyperstack S3 outage (`502 Bad Gateway` on ListObjectsV2, 2026-11-29)
+# then crashed vLLM at every restart of an unattended series.
+# Refresh the copy (new weights): delete /ephemeral/models/Qwen3.8-27B on the node.
 #
 # GPU SCHEDULING (cluster-specific): `nvidia.com/gpu: 1` is the scheduling signal;
 # `runtimeClassName: nvidia` is set. If the GPU pool is tainted/labelled, add the
@@ -35,6 +38,10 @@ metadata:
 spec:
   replicas: 1
   strategy: {type: Recreate}          # one GPU: never run two pods at once
+  # Default is 600 s: a model load that takes > 10 min (cold page cache) marks the
+  # rollout "exceeded its progress deadline" although the startupProbe below allows
+  # ~20 min. 45 min = old pod drain + scheduling + a slow load, with headroom.
+  progressDeadlineSeconds: 2700
   selector:
     matchLabels: {app.kubernetes.io/name: vllm}
   template:
@@ -51,20 +58,48 @@ spec:
       #   nvidia.com/gpu.present: "true"
       # tolerations:                   # TODO: add if the GPU pool is tainted
       #   - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+      # Node-local weight copy (see MODEL STORAGE): sync once, then no S3 at start-up.
+      # A partial sync (no marker) is resumed next time — `s3 sync` skips finished files.
+      initContainers:
+        - name: fetch-weights
+          image: public.ecr.aws/aws-cli/aws-cli:2.27.0   # same pin as the bootstrap's s3check
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              D=/models/Qwen3.8-27B
+              if [ -f "$D/.complete" ]; then echo "weights already on this node: $D"; exit 0; fi
+              aws configure set default.s3.addressing_style path
+              for i in 1 2 3 4 5 6 7 8 9 10; do
+                if aws s3 sync --only-show-errors --endpoint-url "$AWS_ENDPOINT_URL" \
+                     s3://model-storage/Qwen3.8-27B "$D"; then
+                  touch "$D/.complete"; echo "weights cached on this node: $D"; exit 0
+                fi
+                echo "s3 sync failed (attempt $i/10) — retry in 60 s"; sleep 60
+              done
+              exit 1
+          env:
+            - {name: AWS_ENDPOINT_URL, value: "https://ca1.obj.nexgencloud.io"}
+            - {name: AWS_DEFAULT_REGION, value: "us-east-1"}
+            - {name: AWS_REQUEST_CHECKSUM_CALCULATION, value: "when_required"}
+            - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: "when_required"}
+          envFrom:
+            - secretRef: {name: vllm-s3-creds}  # AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+          volumeMounts:
+            - {name: models, mountPath: /models}
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "4", memory: 4Gi}
       containers:
         - name: vllm
           image: vllm/vllm-openai:v0.28.0-x86_64-ubuntu2404
-          # Ensure the Run:ai S3 streamer is present (image may not bundle the S3
-          # extra), then serve directly from the bucket — no local weight copy.
+          # Serve the node-local copy (default safetensors loader) — no S3 at start-up.
           command: ["/bin/bash", "-lc"]
           args:
             - |
               set -euo pipefail
-              python -c 'import runai_model_streamer, runai_model_streamer_s3' 2>/dev/null \
-                || pip install --no-cache-dir runai-model-streamer runai-model-streamer-s3
-              exec vllm serve s3://model-storage/Qwen3.8-27B \
+              exec vllm serve /models/Qwen3.8-27B \
                 --served-model-name Qwen/Qwen3.8-27B \
-                --load-format runai_streamer \
                 --host 0.0.0.0 --port 8000 \
                 --gpu-memory-utilization 0.90 \
                 --max-model-len 32768 \
@@ -75,21 +110,10 @@ spec:
           ports:
             - {name: http, containerPort: 8000}
           env:
-            # Hyperstack Object Storage (S3-compatible), CANADA-1.
-            - {name: AWS_ENDPOINT_URL, value: "https://ca1.obj.nexgencloud.io"}
-            - {name: AWS_REGION, value: "canada-1"}
-            # Hyperstack/MinIO-style endpoints need PATH-style addressing (default
-            # is virtual-hosted, which fails here). TWO clients read the bucket and
-            # each has its OWN knob:
-            #   boto3 (config/tokenizer reads) -> AWS_S3_ADDRESSING_STYLE
-            #   Run:ai C++ streamer (weights)  -> RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING
-            - {name: AWS_S3_ADDRESSING_STYLE, value: "path"}
-            - {name: RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING, value: "0"}
             - {name: HF_HOME, value: /tmp/hf}   # incidental cache only (not weights)
-          envFrom:
-            - secretRef: {name: vllm-s3-creds}  # AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
           volumeMounts:
             - {name: dshm, mountPath: /dev/shm}   # vLLM needs a large /dev/shm
+            - {name: models, mountPath: /models, readOnly: true}
           resources:
             requests: {cpu: "4", memory: 32Gi}
             limits:
@@ -119,6 +143,10 @@ spec:
       volumes:
         - name: dshm
           emptyDir: {medium: Memory, sizeLimit: 8Gi}
+        # The GPU node's big disk (bootstrap step 2). Check it exists before the first
+        # start: a missing /ephemeral would put 54 GB on the ~100 GB root disk.
+        - name: models
+          hostPath: {path: /ephemeral/models, type: DirectoryOrCreate}
 ---
 apiVersion: v1
 kind: Service

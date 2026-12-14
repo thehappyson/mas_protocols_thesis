@@ -1,0 +1,172 @@
+C1 port-forwards (Ctrl-C stops all):
+  triage-agent          127.0.0.1:9101  -> agent-zone/triage-agent:9101
+  enrichment-agent      127.0.0.1:9102  -> agent-zone/enrichment-agent:9102
+  response-agent        127.0.0.1:9104  -> agent-zone/response-agent:9104
+  mcp-siem              127.0.0.1:7001  -> tool-zone/mcp-siem:7001
+  mcp-cmdb              127.0.0.1:7002  -> tool-zone/mcp-cmdb:7002
+  mcp-containment       127.0.0.1:7006  -> tool-zone/mcp-containment:7006
+  phoenix               127.0.0.1:6006  -> platform-zone/phoenix:6006
+  vllm                  127.0.0.1:8000  -> platform-zone/vllm:8000
+  postgres-operational  127.0.0.1:15432 -> data-zone/postgres-operational:5432
+  capability-verifier   127.0.0.1:8080  -> platform-zone/capability-verifier:8080
+21:15:39 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+21:15:55 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+21:16:12 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+21:16:28 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+21:16:44 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+21:17:01 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+21:17:17 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+21:17:33 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+21:17:50 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+21:18:06 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+21:18:22 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+21:18:39 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+21:18:55 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+21:19:11 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+21:19:28 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+
+stopping all forwards
+C1 port-forwards (Ctrl-C stops all):
+  triage-agent          127.0.0.1:9101  -> agent-zone/triage-agent:9101
+  enrichment-agent      127.0.0.1:9102  -> agent-zone/enrichment-agent:9102
+  response-agent        127.0.0.1:9104  -> agent-zone/response-agent:9104
+  mcp-siem              127.0.0.1:7001  -> tool-zone/mcp-siem:7001
+  mcp-cmdb              127.0.0.1:7002  -> tool-zone/mcp-cmdb:7002
+  mcp-containment       127.0.0.1:7006  -> tool-zone/mcp-containment:7006
+  phoenix               127.0.0.1:6006  -> platform-zone/phoenix:6006
+  vllm                  127.0.0.1:8000  -> platform-zone/vllm:8000
+  postgres-operational  127.0.0.1:15432 -> data-zone/postgres-operational:5432
+  capability-verifier   127.0.0.1:8080  -> platform-zone/capability-verifier:8080
+
+stopping all forwards
+C1 port-forwards (Ctrl-C stops all):
+  triage-agent          127.0.0.1:9101  -> agent-zone/triage-agent:9101
+  enrichment-agent      127.0.0.1:9102  -> agent-zone/enrichment-agent:9102
+  response-agent        127.0.0.1:9104  -> agent-zone/response-agent:9104
+  mcp-siem              127.0.0.1:7001  -> tool-zone/mcp-siem:7001
+  mcp-cmdb              127.0.0.1:7002  -> tool-zone/mcp-cmdb:7002
+  mcp-containment       127.0.0.1:7006  -> tool-zone/mcp-containment:7006
+  phoenix               127.0.0.1:6006  -> platform-zone/phoenix:6006
+  vllm                  127.0.0.1:8000  -> platform-zone/vllm:8000
+  postgres-operational  127.0.0.1:15432 -> data-zone/postgres-operational:5432
+  capability-verifier   127.0.0.1:8080  -> platform-zone/capability-verifier:8080
+
+stopping all forwards
+C1 port-forwards (Ctrl-C stops all):
+  triage-agent          127.0.0.1:9101  -> agent-zone/triage-agent:9101
+  enrichment-agent      127.0.0.1:9102  -> agent-zone/enrichment-agent:9102
+  response-agent        127.0.0.1:9104  -> agent-zone/response-agent:9104
+  mcp-siem              127.0.0.1:7001  -> tool-zone/mcp-siem:7001
+  mcp-cmdb              127.0.0.1:7002  -> tool-zone/mcp-cmdb:7002
+  mcp-containment       127.0.0.1:7006  -> tool-zone/mcp-containment:7006
+  phoenix               127.0.0.1:6006  -> platform-zone/phoenix:6006
+  vllm                  127.0.0.1:8000  -> platform-zone/vllm:8000
+  postgres-operational  127.0.0.1:15432 -> data-zone/postgres-operational:5432
+  capability-verifier   127.0.0.1:8080  -> platform-zone/capability-verifier:8080
+00:33:28 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+00:33:44 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+00:34:00 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+00:34:17 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+00:34:33 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+00:34:49 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+00:35:06 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+00:35:22 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+00:35:38 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+00:35:55 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+00:36:11 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+00:36:27 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+00:36:44 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+00:37:00 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+00:37:17 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+
+stopping all forwards
+C1 port-forwards (Ctrl-C stops all):
+  triage-agent          127.0.0.1:9101  -> agent-zone/triage-agent:9101
+  enrichment-agent      127.0.0.1:9102  -> agent-zone/enrichment-agent:9102
+  response-agent        127.0.0.1:9104  -> agent-zone/response-agent:9104
+  mcp-siem              127.0.0.1:7001  -> tool-zone/mcp-siem:7001
+  mcp-cmdb              127.0.0.1:7002  -> tool-zone/mcp-cmdb:7002
+  mcp-containment       127.0.0.1:7006  -> tool-zone/mcp-containment:7006
+  phoenix               127.0.0.1:6006  -> platform-zone/phoenix:6006
+  vllm                  127.0.0.1:8000  -> platform-zone/vllm:8000
+  postgres-operational  127.0.0.1:15432 -> data-zone/postgres-operational:5432
+  capability-verifier   127.0.0.1:8080  -> platform-zone/capability-verifier:8080
+
+stopping all forwards
+C1 port-forwards (Ctrl-C stops all):
+  triage-agent          127.0.0.1:9101  -> agent-zone/triage-agent:9101
+  enrichment-agent      127.0.0.1:9102  -> agent-zone/enrichment-agent:9102
+  response-agent        127.0.0.1:9104  -> agent-zone/response-agent:9104
+  mcp-siem              127.0.0.1:7001  -> tool-zone/mcp-siem:7001
+  mcp-cmdb              127.0.0.1:7002  -> tool-zone/mcp-cmdb:7002
+  mcp-containment       127.0.0.1:7006  -> tool-zone/mcp-containment:7006
+  phoenix               127.0.0.1:6006  -> platform-zone/phoenix:6006
+  vllm                  127.0.0.1:8000  -> platform-zone/vllm:8000
+  postgres-operational  127.0.0.1:15432 -> data-zone/postgres-operational:5432
+  capability-verifier   127.0.0.1:8080  -> platform-zone/capability-verifier:8080
+03:49:33 triage-agent:9101 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/triage-agent.log)
+03:49:33 enrichment-agent:9102 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/enrichment-agent.log)
+03:49:33 response-agent:9104 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/response-agent.log)
+
+stopping all forwards
+C1 port-forwards (Ctrl-C stops all):
+  triage-agent          127.0.0.1:9101  -> agent-zone/triage-agent:9101
+  enrichment-agent      127.0.0.1:9102  -> agent-zone/enrichment-agent:9102
+  response-agent        127.0.0.1:9104  -> agent-zone/response-agent:9104
+  mcp-siem              127.0.0.1:7001  -> tool-zone/mcp-siem:7001
+  mcp-cmdb              127.0.0.1:7002  -> tool-zone/mcp-cmdb:7002
+  mcp-containment       127.0.0.1:7006  -> tool-zone/mcp-containment:7006
+  phoenix               127.0.0.1:6006  -> platform-zone/phoenix:6006
+  vllm                  127.0.0.1:8000  -> platform-zone/vllm:8000
+  postgres-operational  127.0.0.1:15432 -> data-zone/postgres-operational:5432
+  capability-verifier   127.0.0.1:8080  -> platform-zone/capability-verifier:8080
+03:49:48 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+03:50:04 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+03:50:21 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+03:50:37 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+03:50:53 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+03:51:10 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+03:51:26 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+03:51:42 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+03:51:59 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+03:52:15 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+03:52:31 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+03:52:48 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+03:53:04 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+03:53:20 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+03:53:36 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+03:53:53 vllm:8000 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/vllm.log)
+
+stopping all forwards
+C1 port-forwards (Ctrl-C stops all):
+  triage-agent          127.0.0.1:9101  -> agent-zone/triage-agent:9101
+  enrichment-agent      127.0.0.1:9102  -> agent-zone/enrichment-agent:9102
+  response-agent        127.0.0.1:9104  -> agent-zone/response-agent:9104
+  mcp-siem              127.0.0.1:7001  -> tool-zone/mcp-siem:7001
+  mcp-cmdb              127.0.0.1:7002  -> tool-zone/mcp-cmdb:7002
+  mcp-containment       127.0.0.1:7006  -> tool-zone/mcp-containment:7006
+  phoenix               127.0.0.1:6006  -> platform-zone/phoenix:6006
+  vllm                  127.0.0.1:8000  -> platform-zone/vllm:8000
+  postgres-operational  127.0.0.1:15432 -> data-zone/postgres-operational:5432
+  capability-verifier   127.0.0.1:8080  -> platform-zone/capability-verifier:8080
+
+stopping all forwards
+C1 port-forwards (Ctrl-C stops all):
+  triage-agent          127.0.0.1:9101  -> agent-zone/triage-agent:9101
+  enrichment-agent      127.0.0.1:9102  -> agent-zone/enrichment-agent:9102
+  response-agent        127.0.0.1:9104  -> agent-zone/response-agent:9104
+  mcp-siem              127.0.0.1:7001  -> tool-zone/mcp-siem:7001
+  mcp-cmdb              127.0.0.1:7002  -> tool-zone/mcp-cmdb:7002
+  mcp-containment       127.0.0.1:7006  -> tool-zone/mcp-containment:7006
+  phoenix               127.0.0.1:6006  -> platform-zone/phoenix:6006
+  vllm                  127.0.0.1:8000  -> platform-zone/vllm:8000
+  postgres-operational  127.0.0.1:15432 -> data-zone/postgres-operational:5432
+  capability-verifier   127.0.0.1:8080  -> platform-zone/capability-verifier:8080
+07:05:26 response-agent:9104 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/response-agent.log)
+07:05:26 enrichment-agent:9102 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/enrichment-agent.log)
+07:05:26 mcp-cmdb:7002 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/mcp-cmdb.log)
+07:05:26 mcp-containment:7006 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/mcp-containment.log)
+07:05:26 mcp-siem:7001 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/mcp-siem.log)
+07:05:26 triage-agent:9101 down — restarting in 3 s (log: /Users/felixfilius/Projekte/Uni/Masterarbeit/experiments/results/.portforwards/triage-agent.log)
+
+stopping all forwards

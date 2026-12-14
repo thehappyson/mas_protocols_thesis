@@ -20,7 +20,7 @@ seeded, vLLM Ready. Why this order and these parameters:
 > The manual steps below remain the reference and the fallback.
 
 > **Now six conditions (pinning added):** the series is C0 → C0b → C1 → C2 → **C2+P →
-> C0+P** (~22–24 h), on new images (agents + tools) with the harness hooks and
+> C0+P** (~20 h; the 2026-11-29 series took 19.6 h), on new images (agents + tools) with the harness hooks and
 > `services/pinning.py`. The injector commands below still show the old A1–A5 set: for
 > the measurement use the `A1,A2,A3,A5,A6,A7` commands in
 > [`RUNNING_EXPERIMENTS.md`](RUNNING_EXPERIMENTS.md) §6, and §2a there for the

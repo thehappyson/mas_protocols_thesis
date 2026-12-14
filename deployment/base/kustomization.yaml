@@ -62,10 +62,10 @@ labels:
 images:
   - name: soc-agent
     newName: ghcr.io/thehappyson/soc-agent
-    newTag: 5e1f318c4a7f
+    newTag: f7a6de8c40a8
   - name: soc-tool
     newName: ghcr.io/thehappyson/soc-tool
-    newTag: a5f4333205da
+    newTag: f7a6de8c40a8
 
 # Private-registry pull secret, attached to every pod that runs a private image
 # (agent + tool Deployments, and the workload-generator Job). The `ghcr-pull`

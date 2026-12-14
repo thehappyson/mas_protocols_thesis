@@ -456,20 +456,75 @@ def wait_endpoints(S: Series, cond: str, timeout_s: int = 900) -> None:
         time.sleep(10)
 
 
+VLLM_WAIT_S = 45 * 60                  # drain + schedule + a slow (cold page cache) model load
+
+
+def _kjson(args: list[str]) -> dict | None:
+    p = subprocess.run(["kubectl", *args, "-o", "json"], capture_output=True, text=True, timeout=60)
+    try:
+        return json.loads(p.stdout) if p.returncode == 0 else None
+    except ValueError:
+        return None
+
+
+def vllm_state() -> tuple[bool, str]:
+    """(ready, human-readable state). Ready = the CURRENT generation's pod is available —
+    read from the deployment status, NOT `rollout status`, which gives up at the
+    deployment's progress deadline even while the startup probe is still waiting."""
+    d = _kjson(["-n", "platform-zone", "get", "deploy", "vllm"])
+    if not d:
+        return False, "deployment not readable"
+    want = d["spec"].get("replicas", 1)
+    s = d.get("status", {})
+    ready = (s.get("observedGeneration", 0) >= d["metadata"].get("generation", 0)
+             and s.get("updatedReplicas", 0) == want and s.get("availableReplicas", 0) == want
+             and not s.get("unavailableReplicas"))
+    pods = (_kjson(["-n", "platform-zone", "get", "pods", "-l", "app.kubernetes.io/name=vllm"]) or {}).get("items", [])
+    parts = []
+    for p in sorted(pods, key=lambda p: p["metadata"]["creationTimestamp"]):
+        cs = (p.get("status", {}).get("containerStatuses") or [{}])[0]
+        st = cs.get("state", {})
+        detail = (st.get("waiting", {}).get("reason") or ("terminating" if p["metadata"].get("deletionTimestamp")
+                  else "ready" if cs.get("ready") else "starting (startup probe)" if "running" in st else ""))
+        parts.append(f"{p['metadata']['name'][-5:]} {p['status'].get('phase')} {detail}"
+                     + (f" restarts={cs['restartCount']}" if cs.get("restartCount") else ""))
+    return ready, "; ".join(parts) or "no pod"
+
+
+def wait_vllm(S: Series, what: str) -> None:
+    t0, last = time.time(), None
+    while True:
+        ready, state = vllm_state()
+        if ready:
+            S.log(f"  vLLM Ready ({what}) after {(time.time() - t0) / 60:.1f} min")
+            return
+        if state != last:
+            S.log(f"  vLLM: {state}  [{(time.time() - t0) / 60:.1f} min]")
+            last = state
+        if time.time() - t0 > VLLM_WAIT_S:
+            sh(S, "kubectl -n platform-zone get pods -l app.kubernetes.io/name=vllm -o wide; "
+                  "kubectl -n platform-zone describe pods -l app.kubernetes.io/name=vllm | tail -30",
+               retries=1, check=False)
+            raise Abort(f"vLLM not Ready after {VLLM_WAIT_S // 60} min ({what}) — pod events above; "
+                        "`kubectl -n platform-zone logs deploy/vllm --tail=50` shows the load")
+        time.sleep(15)
+
+
 def restart_vllm(S: Series, cond: str) -> bool:
     """True if vLLM was restarted now (False: already done earlier in this series)."""
     st = S.step(cond, "vllm")
     if st.get("status") == "done":
         return False
     S.log(f"== {cond}: restart vLLM (empties the prefix cache)")
+    if not DRY:
+        # An apply that touched the vLLM template has already started a rollout: let it
+        # finish first — restarting now would kill a pod mid-load (Recreate) and load twice.
+        if not vllm_state()[0]:
+            wait_vllm(S, "rollout already in progress")
     sh(S, "kubectl -n platform-zone rollout restart deploy/vllm")
-    for attempt in (1, 2):                 # model load can take ~25 min
-        out = sh(S, "kubectl -n platform-zone rollout status deploy/vllm --timeout=30m",
-                 retries=1, check=False)
-        if DRY or "successfully rolled out" in out:
-            break
-        if attempt == 2:
-            raise Abort("vLLM not Ready after 60 min")
+    if not DRY:
+        time.sleep(5)                       # let the controller pick up the new generation
+        wait_vllm(S, "after restart")
     st.update(status="done", at=now())
     S.save()
     return True

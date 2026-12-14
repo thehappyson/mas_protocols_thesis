@@ -53,7 +53,8 @@ and `injector.py --config C2 --pinning yes` both label the run `C2+P`.
 ## 0a. Unattended — the whole series in one command
 
 `experiments/series.py` runs §2–§7 for C0 → C0b → C1 → C2 → C2+P → C0+P by itself,
-about 22–24 h on the A100 (split it over two nights with `--conditions` if you like).
+about 20 h on the A100 (the 2026-11-29 series took 19.6 h; split it over two nights
+with `--conditions` if you like).
 Per condition it:
 1. +P only: takes the **pin-set snapshot** of the running, clean deployment (§2a) and
    writes `deployment/components/pinning/pinset.json` if the hashes changed;
@@ -63,12 +64,12 @@ Per condition it:
    `tier=t1` / `tier=t2` with C; with P every agent must log that it loaded exactly the
    captured pin-set, without P no agent may have `PINNING_ENFORCEMENT`); a wrong state
    aborts before any GPU time is spent;
-3. runs `portforwards.sh` itself in the background and starts it **fresh after every
+4. runs `portforwards.sh` itself in the background and starts it **fresh after every
    change** (apply, vLLM restart), before the injector and before every retry, because
    forwards don't always survive a rollout. Logs go to `<series>/portforwards-<label>.log`;
-4. restarts vLLM and waits until it's Ready;
-5. runs the executor; if it stops, it is continued with `--resume`, up to 6 attempts;
-6. runs the injector (not for C0b) and compares the verdicts with the expected table
+5. restarts vLLM and waits until it's Ready (polls up to 45 min);
+6. runs the executor; if it stops, it is continued with `--resume`, up to 6 attempts;
+7. runs the injector (not for C0b) and compares the verdicts with the expected table
    (MEASUREMENT_RUNBOOK.md). A mismatch is recorded as a warning and the series goes on.
 
 At +P it also streams every agent's log and warns about any `[pin] … REJECT` line in
@@ -187,9 +188,9 @@ in its env; it refuses while a harness hook is active):
 ```bash
 kubectl -n agent-zone exec deploy/triage-agent -c agent -- python services/pinning.py snapshot > deployment/components/pinning/pinset.json
 ```
-It lists ~12 tools and 6 cards. Commit it: it is the trust anchor of P. Then apply
-`reportable-c2-p` (or `reportable-p`) and check that each agent loaded it — the counts
-must match the snapshot (e.g. `pin-set 12 tools / 6 cards`):
+It lists 9 tools (all 6 servers, runbook included) and 6 cards. Commit it: it is the
+trust anchor of P. Then apply `reportable-c2-p` (or `reportable-p`) and check that each
+agent loaded it — the counts must match the snapshot (`pin-set 9 tools / 6 cards`):
 ```bash
 kubectl -n agent-zone logs deploy/triage-agent -c agent | grep -m1 "\[pin\]"
 ```
@@ -251,7 +252,7 @@ Local port 15432 avoids clashing with a local Postgres. Phoenix via the public
 NodePort (`http://<public-ip>:30606`) works too; the injector appends `/v1/traces`.
 
 **Where to run it from.** The laptop works if it stays awake and online for the
-whole run (~3.4 h per condition at n = 1000, ~15–16 h for the series). If you need to move, run the same
+whole run (~3.1 h per condition at n = 1000, ~20 h for the series). If you need to move, run the same
 commands (forwards + executor + injector) on a small CPU VM in the same Hyperstack
 region with the kubeconfig and repo copied there — nothing else changes.
 
@@ -424,8 +425,9 @@ $PY experiments/evaluate.py C0=experiments/results/<C0-run> C0b=experiments/resu
 - **Per-hop latency:** taken from the spans of every alert, per A2A hop (handoff =
   sender's PDP attenuation + transport, ingress = receiver's PEP verify), per MCP call
   (pre = attenuation, round trip incl. the server's verify), and per agent (own
-  non-LLM time), plus Δ per hop. On the series this is about +16 ms per PDP call, so
-  about +33 ms per A2A hop and about +31 ms per MCP call.
+  non-LLM time), plus Δ per hop. In the 2026-11-29 series: C1 ≈ +27–33 ms per A2A hop
+  and +28–31 ms per MCP call, C2 ≈ +35–43 / +35–40 ms; P ≈ 0. Per-hop Δ below ~10 ms
+  is between-run noise (C0b vs C0 shows that much).
 - **Against C0b:** with `--noise-floor C0b`, the overhead, decision-stability and
   per-hop Δ tables are repeated with C0b as the baseline (section at the end). An
   effect that shows against only one of the two baselines is that baseline run's noise.
@@ -507,6 +509,8 @@ tearing down.
 | evaluate: `setup differs … not comparable` | runs from different GPU / vLLM / images / resources | don't compare them (e.g. the n=30 pilot vs the n=1000 series: different images) |
 | series.py: `ports […] are taken` | your own `portforwards.sh` (or a manual forward) is still running | Ctrl-C it, then start the series again |
 | series.py: `ABORTED: … not clean` / `PDP does not report 'tier=…'` | the cluster is not in the condition about to run | look at it by hand (§2); fix it, then `--resume` the series |
+| vLLM crashes at start: `botocore … ClientError (502) … ListObjectsV2 … Bad Gateway` / `fetch-weights` init container retrying | Hyperstack object storage outage. Since 2026-11-29 only the FIRST vLLM start on a node reads S3 (weights are cached in `/ephemeral/models`); later restarts don't | either wait until S3 answers again (`s3check`, CLUSTER_BOOTSTRAP step 5; the pod recovers by itself), or fill the node cache straight from Hugging Face: `kubectl apply -f deployment/fetch-model-hf-job.yaml`, follow `kubectl -n platform-zone logs -f job/fetch-model-hf` until `model on the node — done`, delete the Job. Then `--resume` the series |
+| series.py `vLLM not Ready after 45 min` | load failing (see the pod events it prints), or S3 slow on the first, uncached start | `kubectl -n platform-zone logs deploy/vllm --tail=50` (and `-c fetch-weights` for the copy) |
 | injector preflight: `hook:<svc> … answered 404 — images without harness hooks` | images built before pinning, or `HARNESS_HOOKS` not set (base patch not applied) | rebuild both images, bump the `newTag`s, re-apply the overlay |
 | A6b `harness_error`: `threat-intel/lookup_ioc not accepted in the CLEAN state (stale pin-set?)` | the pin-set was taken from other images than the ones running | re-take the snapshot (§2a), re-apply the +P overlay; series.py does this itself when the hashes differ |
 | `pinning.py snapshot` fails: `harness hook active` | an injector run was interrupted mid-attack | wait 120 s (hooks expire), or POST `{"mode":"reset"}` to the named `/__harness` |

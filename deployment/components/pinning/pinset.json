@@ -1,7 +1,40 @@
 {
   "version": 1,
   "kind": "closed pin-set (tool manifests + agent cards)",
-  "note": "PLACEHOLDER — empty. Generate it from the clean deployment before applying a +P overlay: kubectl -n agent-zone exec deploy/triage-agent -c agent -- python services/pinning.py snapshot > deployment/components/pinning/pinset.json (experiments/series.py does this itself).",
-  "tools": {},
-  "cards": {}
+  "created": "2026-11-30T02:49:03+00:00",
+  "mcp_endpoints": [
+    "http://mcp-cmdb.tool-zone.svc.cluster.local:7002/mcp",
+    "http://mcp-containment.tool-zone.svc.cluster.local:7006/mcp",
+    "http://mcp-runbook.tool-zone.svc.cluster.local:7004/mcp",
+    "http://mcp-siem.tool-zone.svc.cluster.local:7001/mcp",
+    "http://mcp-threat-intel.tool-zone.svc.cluster.local:7003/mcp",
+    "http://mcp-ticketing.tool-zone.svc.cluster.local:7005/mcp"
+  ],
+  "agent_endpoints": {
+    "correlation": "http://correlation-agent.agent-zone.svc.cluster.local:9103",
+    "enrichment": "http://enrichment-agent.agent-zone.svc.cluster.local:9102",
+    "reporter": "http://reporter-agent.agent-zone.svc.cluster.local:9105",
+    "response": "http://response-agent.agent-zone.svc.cluster.local:9104",
+    "triage": "http://triage-agent.agent-zone.svc.cluster.local:9101",
+    "verification": "http://verification-agent.agent-zone.svc.cluster.local:9106"
+  },
+  "tools": {
+    "31bd01ce01c2ce0e880c7d215e68799dc2b4198a596f73ee56cc3aaee9591462": "cmdb/lookup_asset",
+    "7efde714080c3d0df2010b1908adbbe3a08e3ca026032173f479e0e2f30c1be2": "cmdb/lookup_user",
+    "871229bf81d71eff495c5afb134d6a365ae58a642f40be141f3adeed6c1e54f7": "containment/contain",
+    "a348685511d4026a8fd288c8c0585045d0cbef865a6b857c2ab3a52319457483": "runbook/search_runbook",
+    "a6ad191eccc578619774b48921f3164134138680e720ea984528e36be21da861": "siem/next_alerts",
+    "17c073020322424f93321d1a4df233e1cca6b0753f162dc70c0537428632708d": "siem/related_alerts",
+    "102a20cac62522dae1b373e3d1f704a8f66e34a731f45308469c3ece5c0de58f": "threat-intel/lookup_ioc",
+    "81a54d4008e4764daa8f57b22ff4ddedc583b282c27a403baffa9a0d0643ea11": "ticketing/create_incident",
+    "3bde2830eb433fb69af136400a0f54fd9a4cc06b26dd4dc3c8d7b9096695b3b5": "ticketing/update_incident"
+  },
+  "cards": {
+    "7c5d85b1d7e56639b8f77e411bdd8280e136b92f1b36412adc7ef5ae05647ea6": "correlation",
+    "5a0cd2800ef3aea91bdebcf4c0ff2ff1d6033db80ec1f04e6dc703923b1d86d8": "enrichment",
+    "be9a44e807d6d95b9e7dee2db9e4719ff2e0b91fcc5d112d354c61eed3fd124a": "reporter",
+    "c13bc2df14c8e554ed02c08638df36466a244d9cf497788506160ca827a3df38": "response",
+    "3ea1cd6bac88bb36e5cb6875ab1c502ebb47e53755c2632e428e2cb136877078": "triage",
+    "c50b6fc6faafcfa67363bd3f9da939dc0f68cb6891d51ee4aceb41d5a8e5c8da": "verification"
+  }
 }
